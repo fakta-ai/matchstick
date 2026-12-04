@@ -1,10 +1,10 @@
 # A merge needs Codex's review of the pull request's latest commit. This sets the commit status `codex` on that
 # commit: pending until Codex's summary comment says it finished reviewing exactly that commit, then success. The
 # default branch's ruleset requires it beside resolved review threads.
-# Codex's summary carries its state as `<!-- codex-review-state:v1 {...} -->` (commit_sha, status), edited as it works.
-# One exception: Dependabot's pull request that changes only flake.lock passes without a review; `check` still has to.
+# One exception: Dependabot's pull request that changes only flake.lock, every commit Dependabot's and signed by
+# GitHub, passes without a review; `check` still has to. The action fakta-ai/codex-gate decides and sets the status.
 # Both triggers run the default branch's copy of this file and check out nothing, so a pull request can't change its
-# own gate. .github/tests/codex.sh runs this step against fixture pull requests.
+# own gate.
 name: codex
 on:
   pull_request_target:
@@ -26,36 +26,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: status
-        id: status
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          PR: ${{ github.event.pull_request.number || github.event.issue.number }}
-        run: |
-          set -euo pipefail
-          pr=$(gh api "repos/$REPO/pulls/$PR")
-          head=$(jq -r .head.sha <<< "$pr")
-          # Dependabot's pull request whose one changed path is flake.lock (a rename's old path counts too)
-          lock=false
-          if [ "$(jq -r .user.login <<< "$pr")" = 'dependabot[bot]' ] && [ "$(jq -r .changed_files <<< "$pr")" = 1 ]; then
-            files=$(gh api "repos/$REPO/pulls/$PR/files" --jq '.[] | .filename, (.previous_filename // empty)')
-            if [ "$files" = flake.lock ]; then
-              lock=true
-            fi
-          fi
-          state=$(gh api --paginate "repos/$REPO/issues/$PR/comments" \
-            --jq '.[] | select(.user.login == "chatgpt-codex-connector[bot]") | .body' \
-            | sed -n 's/.*codex-review-state:v1 \({.*}\) -->.*/\1/p' | tail -n 1)
-          reviewed=$(jq -r '.code_review.commit_sha // empty' <<< "${state:-{\}}")
-          done=$(jq -r '.code_review.status // empty' <<< "${state:-{\}}")
-          if [ "$lock" = true ]; then
-            result=success description="flake.lock only, from Dependabot: no review needed"
-          elif [ "$reviewed" = "$head" ] && [ "$done" = completed ]; then
-            result=success description="Codex reviewed ${head:0:8}"
-          else
-            result=pending description="Waiting for Codex's review of ${head:0:8}"
-          fi
-          echo "$result: $description"
-          gh api -X POST "repos/$REPO/statuses/$head" -f state="$result" -f context=codex -f description="$description" \
-            --silent
+      - uses: fakta-ai/codex-gate@5b7b15a020cffb1a4d8c9c172942b9e21b595fb2 # v1.0.0
+        with:
+          trusted-apps: dependabot[bot] 49699333
+          trusted-paths: flake.lock

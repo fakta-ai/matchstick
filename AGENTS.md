@@ -13,7 +13,6 @@ golangci-lint run ./...        # configuration in .golangci.yml
 govulncheck ./...
 helm lint deploy/chart/matchstick
 helm lint deploy/chart/matchstick --values deploy/chart/matchstick/ci/azure-values.yaml
-bash .github/tests/codex.sh    # the review gate: Dependabot's flake.lock-only pull requests pass without a review
 bash .github/tests/release.sh  # the release's decisions: which version, the tag, the chart's image, the end-to-end wait
 # what a release builds, published nowhere (needs syft, and Docker for the image)
 go run github.com/goreleaser/goreleaser/v2@v2.19.0 release --snapshot --clean --skip=sign

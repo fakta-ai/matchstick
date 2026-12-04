@@ -22,7 +22,6 @@ golangci-lint run ./...
 go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
 helm lint deploy/chart/matchstick
 helm lint deploy/chart/matchstick --values deploy/chart/matchstick/ci/azure-values.yaml
-bash .github/tests/codex.sh
 bash .github/tests/release.sh
 # what a release builds, published nowhere; needs syft (https://github.com/anchore/syft), and Docker for the image
 go run github.com/goreleaser/goreleaser/v2@v2.19.0 release --snapshot --clean --skip=sign

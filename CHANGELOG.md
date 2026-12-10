@@ -7,6 +7,15 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `pools[].azure.publicIP`: each machine gets a Standard static public IPv4 address of its own, `<name>-ip`, attached
+  to its network interface and deleted with it, for subnets with no NAT gateway, firewall or load balancer outbound
+  rule. Azure's implicit default outbound access is not guaranteed for such subnets and can leave a new VM without
+  outbound connectivity, so its runner never comes online. Inbound stays closed (a Standard address admits nothing a
+  network security group does not allow). An address left without its machine is found and deleted like a network
+  interface left without its VM; `PublicIPCountLimitReached` pauses creation as other capacity refusals do. The pool's
+  role needs `Microsoft.Network/publicIPAddresses/read`, `write`, `delete` and `join/action`; the chart's values schema
+  accepts the field.
+
 - [docs/operations.md](docs/operations.md) suggests an alert on machines made without a job starting on them: a pool's
   creations in the last hour less its jobs started. A machine whose claim is refused or whose runner exits before
   taking a job powers itself off and is deleted as `finished`, which neither the `unregistered` alert nor the creation

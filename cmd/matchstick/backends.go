@@ -94,7 +94,7 @@ func newBackends(ctx context.Context, cfg *config.Config, pools []config.Pool, s
 		}
 		shape := azure.Shape{Size: p.Azure.Size, Image: p.Azure.Image, Identity: p.Azure.Identity,
 			EphemeralOSDisk: p.Azure.EphemeralOSDisk, OSDiskSizeGB: p.Azure.OSDiskSizeGB, Spot: p.Azure.Spot,
-			AcceleratedNetworking: p.Azure.AcceleratedNetworking}
+			AcceleratedNetworking: p.Azure.AcceleratedNetworking, PublicIP: p.Azure.PublicIP}
 		if p.Azure.CustomData != "" {
 			if shape.CustomData, err = os.ReadFile(p.Azure.CustomData); err != nil {
 				return nil, op.Errorf(op.CodeInvalidConfig, "pool %s: customData: %v", p.Name, err)

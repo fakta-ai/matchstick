@@ -1,5 +1,6 @@
-// Package azure is a Provider on Azure virtual machines: per machine one network interface with a private address
-// only, and one VM from a Compute Gallery image whose OS disk and network interface are deleted with it.
+// Package azure is a Provider on Azure virtual machines: per machine one network interface, with a private address and,
+// if the pool asks for it, a public address of its own, and one VM from a Compute Gallery image whose OS disk and
+// network interface (and the network interface's public address) are deleted with it.
 package azure
 
 import (
@@ -22,7 +23,7 @@ import (
 	"github.com/fakta-ai/matchstick/internal/provider"
 )
 
-// Tags on every VM and network interface matchstick creates.
+// Tags on every VM, network interface and public IP address matchstick creates.
 const (
 	TagInstance  = "matchstick-instance"
 	TagPool      = "matchstick-pool"
@@ -37,7 +38,8 @@ const (
 	allocationWait = time.Minute
 	// spotRest is how long a pool uses regular priority after Spot had no capacity.
 	spotRest = 30 * time.Minute
-	// leftoverAge is how old a network interface without its VM must be to count as failed rather than pending.
+	// leftoverAge is how old a network interface or public IP address without its VM must be to count as failed
+	// rather than pending.
 	leftoverAge = 2 * time.Minute
 	adminUser   = "runner"
 )
@@ -59,7 +61,10 @@ type Shape struct {
 	OSDiskSizeGB          int32
 	Spot                  bool
 	AcceleratedNetworking bool
-	CustomData            []byte
+	// PublicIP gives each machine a Standard static public IPv4 address of its own on its network interface, deleted
+	// with the network interface.
+	PublicIP   bool
+	CustomData []byte
 }
 
 // Provider manages one pool's machines.
@@ -70,6 +75,7 @@ type Provider struct {
 	pool     string
 	vms      *armcompute.VirtualMachinesClient
 	nics     *armnetwork.InterfacesClient
+	ips      *armnetwork.PublicIPAddressesClient
 	attest   *attestation
 	now      func() time.Time
 
@@ -90,30 +96,50 @@ func New(cloud Cloud, shape Shape, instance, pool string, cred azcore.TokenCrede
 	if err != nil {
 		return nil, err
 	}
+	ips, err := armnetwork.NewPublicIPAddressesClient(cloud.SubscriptionID, cred, opts)
+	if err != nil {
+		return nil, err
+	}
 	roots, err := azureRoots()
 	if err != nil {
 		return nil, err
 	}
-	return &Provider{cloud: cloud, shape: shape, instance: instance, pool: pool, vms: vms, nics: nics,
+	return &Provider{cloud: cloud, shape: shape, instance: instance, pool: pool, vms: vms, nics: nics, ips: ips,
 		attest: newAttestation(roots, httpDownload()), now: time.Now}, nil
 }
 
 func nicName(machine string) string { return machine + "-nic" }
 
-// Create creates the network interface, then the VM, and waits up to a minute for the VM's allocation.
+func ipName(machine string) string { return machine + "-ip" }
+
+// Create creates the public IP address if the pool has one, then the network interface, then the VM, and waits up to
+// a minute for the VM's allocation.
 func (p *Provider) Create(ctx context.Context, spec provider.CreateSpec) error {
 	now := p.now().UTC()
 	spot := p.shape.Spot && !now.Before(p.spotUntil())
 	tags := p.tags(now, spec.ExpiresAt, spot)
 
+	var ipID string
+	if p.shape.PublicIP {
+		ipPoller, err := p.ips.BeginCreateOrUpdate(ctx, p.cloud.ResourceGroup, ipName(spec.Name), p.publicIP(tags), nil)
+		if err != nil {
+			return classify(err, "public IP address")
+		}
+		ip, err := ipPoller.PollUntilDone(ctx, nil)
+		if err != nil {
+			return p.dropIP(ctx, spec.Name, classify(err, "public IP address"))
+		}
+		ipID = *ip.ID
+	}
+
 	nicPoller, err := p.nics.BeginCreateOrUpdate(ctx, p.cloud.ResourceGroup, nicName(spec.Name),
-		p.nic(tags), nil)
+		p.nic(tags, ipID), nil)
 	if err != nil {
-		return classify(err, false)
+		return p.dropIP(ctx, spec.Name, classify(err, "network interface"))
 	}
 	nic, err := nicPoller.PollUntilDone(ctx, nil)
 	if err != nil {
-		return classify(err, false)
+		return p.dropIP(ctx, spec.Name, classify(err, "network interface"))
 	}
 
 	vm, err := p.vm(spec, *nic.ID, tags, spot)
@@ -122,7 +148,7 @@ func (p *Provider) Create(ctx context.Context, spec provider.CreateSpec) error {
 	}
 	vmPoller, err := p.vms.BeginCreateOrUpdate(ctx, p.cloud.ResourceGroup, spec.Name, vm, nil)
 	if err != nil {
-		// Azure did not accept the VM, so its network interface is all there is.
+		// Azure did not accept the VM, so its network interface is all there is; its public IP address goes with it.
 		if _, delErr := p.nics.BeginDelete(context.WithoutCancel(ctx), p.cloud.ResourceGroup, nicName(spec.Name),
 			nil); delErr != nil && !notFound(delErr) {
 			err = errors.Join(err, delErr)
@@ -137,6 +163,18 @@ func (p *Provider) Create(ctx context.Context, spec provider.CreateSpec) error {
 	return nil
 }
 
+// dropIP deletes the public IP address of a machine whose network interface was not made, joining any failure to err.
+func (p *Provider) dropIP(ctx context.Context, machine string, err error) error {
+	if !p.shape.PublicIP {
+		return err
+	}
+	if _, delErr := p.ips.BeginDelete(context.WithoutCancel(ctx), p.cloud.ResourceGroup, ipName(machine),
+		nil); delErr != nil && !notFound(delErr) {
+		return errors.Join(err, delErr)
+	}
+	return err
+}
+
 // failed reports a VM creation failure. A Spot VM without capacity makes the pool use regular priority for a while;
 // the pool's next round creates the replacement.
 func (p *Provider) failed(err error, spot bool) error {
@@ -146,7 +184,7 @@ func (p *Provider) failed(err error, spot bool) error {
 		p.mu.Unlock()
 		return fmt.Errorf("azure: no Spot capacity, using regular priority for %s: %w", spotRest, err)
 	}
-	return classify(err, true)
+	return classify(err, "VM")
 }
 
 func (p *Provider) spotUntil() time.Time {
@@ -169,20 +207,43 @@ func (p *Provider) tags(now, expires time.Time, spot bool) map[string]*string {
 	}
 }
 
-func (p *Provider) nic(tags map[string]*string) armnetwork.Interface {
+// publicIP is a machine's own public address: Standard, so closed to inbound traffic unless a network security group
+// allows it, static and regional, as the VMs are.
+func (p *Provider) publicIP(tags map[string]*string) armnetwork.PublicIPAddress {
+	return armnetwork.PublicIPAddress{
+		Location: new(p.cloud.Location),
+		Tags:     tags,
+		SKU: &armnetwork.PublicIPAddressSKU{
+			Name: new(armnetwork.PublicIPAddressSKUNameStandard),
+			Tier: new(armnetwork.PublicIPAddressSKUTierRegional),
+		},
+		Properties: &armnetwork.PublicIPAddressPropertiesFormat{
+			PublicIPAllocationMethod: new(armnetwork.IPAllocationMethodStatic),
+			PublicIPAddressVersion:   new(armnetwork.IPVersionIPv4),
+		},
+	}
+}
+
+// nic is a machine's network interface; with the public IP address ipID, if set, which Azure deletes with the
+// interface.
+func (p *Provider) nic(tags map[string]*string, ipID string) armnetwork.Interface {
+	ip := &armnetwork.InterfaceIPConfigurationPropertiesFormat{
+		Primary:                   new(true),
+		PrivateIPAllocationMethod: new(armnetwork.IPAllocationMethodDynamic),
+		Subnet:                    &armnetwork.Subnet{ID: new(p.cloud.SubnetID)},
+	}
+	if ipID != "" {
+		ip.PublicIPAddress = &armnetwork.PublicIPAddress{
+			ID:         new(ipID),
+			Properties: &armnetwork.PublicIPAddressPropertiesFormat{DeleteOption: new(armnetwork.DeleteOptionsDelete)},
+		}
+	}
 	return armnetwork.Interface{
 		Location: new(p.cloud.Location),
 		Tags:     tags,
 		Properties: &armnetwork.InterfacePropertiesFormat{
 			EnableAcceleratedNetworking: new(p.shape.AcceleratedNetworking),
-			IPConfigurations: []*armnetwork.InterfaceIPConfiguration{{
-				Name: new("primary"),
-				Properties: &armnetwork.InterfaceIPConfigurationPropertiesFormat{
-					Primary:                   new(true),
-					PrivateIPAllocationMethod: new(armnetwork.IPAllocationMethodDynamic),
-					Subnet:                    &armnetwork.Subnet{ID: new(p.cloud.SubnetID)},
-				},
-			}},
+			IPConfigurations:            []*armnetwork.InterfaceIPConfiguration{{Name: new("primary"), Properties: ip}},
 		},
 	}
 }
@@ -264,7 +325,7 @@ func (p *Provider) osDisk(machine string) *armcompute.OSDisk {
 	return disk
 }
 
-// List returns the pool's VMs, and its network interfaces left without a VM.
+// List returns the pool's VMs, and its network interfaces and public IP addresses left without a VM.
 func (p *Provider) List(ctx context.Context) ([]plan.Machine, error) {
 	machines := []plan.Machine{}
 	seen := map[string]bool{}
@@ -304,7 +365,32 @@ func (p *Provider) List(ctx context.Context) ([]plan.Machine, error) {
 			if !ok || seen[name] {
 				continue
 			}
-			machines = append(machines, leftover(name, nic, p.now()))
+			seen[name] = true
+			deleting := nic.Properties != nil &&
+				deref(nic.Properties.ProvisioningState) == armnetwork.ProvisioningStateDeleting
+			machines = append(machines, leftover(name, nic.Tags, deleting, p.now()))
+		}
+	}
+	if !p.shape.PublicIP {
+		return machines, nil
+	}
+	ips := p.ips.NewListPager(p.cloud.ResourceGroup, nil)
+	for ips.More() {
+		page, err := ips.NextPage(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("azure: listing public IP addresses: %w", err)
+		}
+		for _, ip := range page.Value {
+			if ip == nil || ip.Name == nil || !p.owns(ip.Tags) {
+				continue
+			}
+			name, ok := strings.CutSuffix(*ip.Name, "-ip")
+			if !ok || seen[name] {
+				continue
+			}
+			deleting := ip.Properties != nil &&
+				deref(ip.Properties.ProvisioningState) == armnetwork.ProvisioningStateDeleting
+			machines = append(machines, leftover(name, ip.Tags, deleting, p.now()))
 		}
 	}
 	return machines, nil
@@ -315,7 +401,8 @@ func (p *Provider) owns(tags map[string]*string) bool {
 }
 
 // Delete starts deleting the VM, which takes its OS disk and network interface with it, or the network interface if no
-// VM is left. It returns once Azure has accepted the deletion.
+// VM is left, which takes its public IP address with it, or the public IP address if neither is left. It returns once
+// Azure has accepted the deletion.
 func (p *Provider) Delete(ctx context.Context, name string) error {
 	vm, err := p.vms.Get(ctx, p.cloud.ResourceGroup, name, nil)
 	switch {
@@ -333,7 +420,7 @@ func (p *Provider) Delete(ctx context.Context, name string) error {
 	nic, err := p.nics.Get(ctx, p.cloud.ResourceGroup, nicName(name), nil)
 	switch {
 	case notFound(err):
-		return nil
+		return p.deleteIP(ctx, name)
 	case err != nil:
 		return fmt.Errorf("azure: network interface of %s: %w", name, err)
 	case !p.owns(nic.Tags):
@@ -341,6 +428,26 @@ func (p *Provider) Delete(ctx context.Context, name string) error {
 	}
 	if _, err := p.nics.BeginDelete(ctx, p.cloud.ResourceGroup, nicName(name), nil); err != nil && !notFound(err) {
 		return fmt.Errorf("azure: deleting network interface of %s: %w", name, err)
+	}
+	return nil
+}
+
+// deleteIP starts deleting the machine's public IP address, if the pool has them and it is left.
+func (p *Provider) deleteIP(ctx context.Context, name string) error {
+	if !p.shape.PublicIP {
+		return nil
+	}
+	ip, err := p.ips.Get(ctx, p.cloud.ResourceGroup, ipName(name), nil)
+	switch {
+	case notFound(err):
+		return nil
+	case err != nil:
+		return fmt.Errorf("azure: public IP address of %s: %w", name, err)
+	case !p.owns(ip.Tags):
+		return fmt.Errorf("azure: public IP address of %s is not this pool's", name)
+	}
+	if _, err := p.ips.BeginDelete(ctx, p.cloud.ResourceGroup, ipName(name), nil); err != nil && !notFound(err) {
+		return fmt.Errorf("azure: deleting public IP address of %s: %w", name, err)
 	}
 	return nil
 }
@@ -406,11 +513,12 @@ func machine(vm armcompute.VirtualMachine, view *armcompute.VirtualMachineInstan
 	return m
 }
 
-// leftover maps a network interface without its VM: pending while young (its VM may be about to appear), failed after.
-func leftover(name string, nic *armnetwork.Interface, now time.Time) plan.Machine {
-	m := plan.Machine{Name: name, State: plan.Failed, CreatedAt: tagTime(nic.Tags, TagCreatedAt),
-		ExpiresAt: tagTime(nic.Tags, TagExpiresAt)}
-	if nic.Properties != nil && deref(nic.Properties.ProvisioningState) == armnetwork.ProvisioningStateDeleting {
+// leftover maps a network interface or public IP address without its VM, from its tags: pending while young (its VM
+// may be about to appear), failed after, deleting while Azure deletes it.
+func leftover(name string, tags map[string]*string, deleting bool, now time.Time) plan.Machine {
+	m := plan.Machine{Name: name, State: plan.Failed, CreatedAt: tagTime(tags, TagCreatedAt),
+		ExpiresAt: tagTime(tags, TagExpiresAt)}
+	if deleting {
 		m.State = plan.Deleting
 	} else if now.Sub(m.CreatedAt) < leftoverAge {
 		m.State = plan.Pending
@@ -434,6 +542,8 @@ var capacityCodes = map[string]bool{
 	"ZonalAllocationFailed":                 true,
 	"OverconstrainedAllocationRequest":      true,
 	"OverconstrainedZonalAllocationRequest": true,
+	// the region's public IP address quota
+	"PublicIPCountLimitReached": true,
 }
 
 // capacity reports whether err is Azure refusing for lack of quota or capacity.
@@ -449,12 +559,8 @@ func capacity(err error) bool {
 	return re.ErrorCode == "OperationNotAllowed" && strings.Contains(strings.ToLower(re.Error()), "quota")
 }
 
-// classify wraps capacity refusals in provider.ErrCapacity.
-func classify(err error, vm bool) error {
-	what := "network interface"
-	if vm {
-		what = "VM"
-	}
+// classify wraps capacity refusals in provider.ErrCapacity; what names the resource that was being created.
+func classify(err error, what string) error {
 	if capacity(err) {
 		return fmt.Errorf("azure: creating %s: %w: %w", what, provider.ErrCapacity, err)
 	}

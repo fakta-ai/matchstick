@@ -161,8 +161,10 @@ az network vnet subnet create --resource-group acme-network --vnet-name acme-vne
   --address-prefixes 10.20.8.0/22
 ```
 
-Runners get a private address in the subnet and no public one. The subnet needs outbound HTTPS to GitHub (through a
-NAT gateway or a firewall), and must reach matchstick's claim endpoint, a Service in the cluster (step 6).
+Runners get a private address in the subnet. The subnet needs outbound HTTPS to GitHub, through a NAT gateway or a
+firewall, or through a public address of each machine's own (the pool's `azure.publicIP`,
+[configuration](configuration.md#public-addresses)); and it must reach matchstick's claim endpoint, a Service in the
+cluster (step 6).
 
 ### Runner image
 
@@ -176,7 +178,7 @@ with Packer or Azure VM Image Builder. The pool's VM size must support the image
 
 matchstick creates, reads and deletes VMs and network interfaces in the runners' resource group, joins network
 interfaces to the subnet, reads the image, and attaches each pool's identity to its VMs. This custom role allows
-exactly those actions:
+exactly those actions; pools with `azure.publicIP` also need the four public IP address actions below the role:
 
 ```json
 {
@@ -213,11 +215,21 @@ exactly those actions:
 | `galleries/…/read` | the pools' image |
 | `userAssignedIdentities/assign/action` | a pool's `azure.identity`, if it has one |
 
+For pools with `azure.publicIP`, add these to the role's `Actions`: each machine's public address, created before its
+network interface, joined to it and deleted with it.
+
+```json
+"Microsoft.Network/publicIPAddresses/read",
+"Microsoft.Network/publicIPAddresses/write",
+"Microsoft.Network/publicIPAddresses/delete",
+"Microsoft.Network/publicIPAddresses/join/action"
+```
+
 ```sh
 az role definition create --role-definition @matchstick-role.json
 ```
 
-matchstick acts only on VMs and network interfaces it tagged as its own, in the one resource group.
+matchstick acts only on VMs, network interfaces and public IP addresses it tagged as its own, in the one resource group.
 
 ### matchstick's identity
 

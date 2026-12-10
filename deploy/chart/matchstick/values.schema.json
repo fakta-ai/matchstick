@@ -202,6 +202,7 @@
             "osDiskSizeGB": {"type": "integer", "minimum": 0, "maximum": 2147483647},
             "spot": {"type": "boolean"},
             "acceleratedNetworking": {"type": "boolean"},
+            "publicIP": {"type": "boolean"},
             "customData": {"type": "string"}
           }
         }

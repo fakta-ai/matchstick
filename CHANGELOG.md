@@ -5,6 +5,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-10
+
 ### Added
 
 - `pools[].azure.publicIP`: each machine gets a Standard static public IPv4 address of its own, `<name>-ip`, attached

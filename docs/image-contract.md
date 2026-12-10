@@ -75,8 +75,9 @@ accepting runner versions some time after a newer one is released; keep the runn
 ## What the image gets
 
 - The pool's managed identity, if `azure.identity` is set; none otherwise.
-- A private address in the configured subnet and no public address; outbound access is whatever the network allows.
-  The runner needs HTTPS to GitHub, and the VM must reach `claimURL`.
+- A private address in the configured subnet and, only if the pool sets `azure.publicIP`, a public address of its
+  own, closed to inbound traffic unless a network security group allows it. Outbound access is whatever the network
+  and that address allow. The runner needs HTTPS to GitHub, and the VM must reach `claimURL`.
 - An unusable SSH key for the user `runner` (Azure requires one); there is no way to log in.
 - The pool's `azure.customData` file, if set, as custom data (cloud-init reads it).
 

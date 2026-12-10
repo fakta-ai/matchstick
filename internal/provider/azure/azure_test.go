@@ -33,9 +33,13 @@ type azureWorld struct {
 	vms         map[string]armcompute.VirtualMachine
 	views       map[string]string // power state code per VM
 	nics        map[string]armnetwork.Interface
+	ips         map[string]armnetwork.PublicIPAddress
 	created     []armcompute.VirtualMachine
 	deletedVMs  []string
 	deletedNICs []string
+	deletedIPs  []string
+	nicErr      []string // error codes for the next network interface PUTs
+	ipErr       []string // error codes for the next public IP address PUTs
 	createErr   []string // error codes for the next VM PUTs, refused before acceptance
 	allocErr    []string // error codes for the next VM creations, failing after acceptance
 	getErr      []string // error codes for the next VM GETs, refused as forbidden
@@ -44,7 +48,7 @@ type azureWorld struct {
 func newProvider(t *testing.T, shape Shape) (*Provider, *azureWorld) {
 	t.Helper()
 	w := &azureWorld{vms: map[string]armcompute.VirtualMachine{}, views: map[string]string{},
-		nics: map[string]armnetwork.Interface{}}
+		nics: map[string]armnetwork.Interface{}, ips: map[string]armnetwork.PublicIPAddress{}}
 	vmServer := computefake.VirtualMachinesServer{
 		BeginCreateOrUpdate: func(_ context.Context, _, name string, vm armcompute.VirtualMachine,
 			_ *armcompute.VirtualMachinesClientBeginCreateOrUpdateOptions) (
@@ -124,6 +128,11 @@ func newProvider(t *testing.T, shape Shape) (*Provider, *azureWorld) {
 			resp azfake.PollerResponder[armnetwork.InterfacesClientCreateOrUpdateResponse], errResp azfake.ErrorResponder) {
 			w.mu.Lock()
 			defer w.mu.Unlock()
+			if len(w.nicErr) > 0 {
+				errResp.SetResponseError(http.StatusConflict, w.nicErr[0])
+				w.nicErr = w.nicErr[1:]
+				return
+			}
 			nic.Name = new(name)
 			nic.ID = new("/subscriptions/s/resourceGroups/runners/providers/Microsoft.Network/networkInterfaces/" + name)
 			w.nics[name] = nic
@@ -164,6 +173,57 @@ func newProvider(t *testing.T, shape Shape) (*Provider, *azureWorld) {
 			return
 		},
 	}
+	ipServer := networkfake.PublicIPAddressesServer{
+		BeginCreateOrUpdate: func(_ context.Context, _, name string, ip armnetwork.PublicIPAddress,
+			_ *armnetwork.PublicIPAddressesClientBeginCreateOrUpdateOptions) (
+			resp azfake.PollerResponder[armnetwork.PublicIPAddressesClientCreateOrUpdateResponse], errResp azfake.ErrorResponder) {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			if len(w.ipErr) > 0 {
+				errResp.SetResponseError(http.StatusBadRequest, w.ipErr[0])
+				w.ipErr = w.ipErr[1:]
+				return
+			}
+			ip.Name = new(name)
+			ip.ID = new("/subscriptions/s/resourceGroups/runners/providers/Microsoft.Network/publicIPAddresses/" + name)
+			w.ips[name] = ip
+			resp.SetTerminalResponse(http.StatusOK, armnetwork.PublicIPAddressesClientCreateOrUpdateResponse{PublicIPAddress: ip}, nil)
+			return
+		},
+		NewListPager: func(string, *armnetwork.PublicIPAddressesClientListOptions) (
+			resp azfake.PagerResponder[armnetwork.PublicIPAddressesClientListResponse]) {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			var page []*armnetwork.PublicIPAddress
+			for _, ip := range w.ips {
+				page = append(page, new(ip))
+			}
+			resp.AddPage(http.StatusOK, armnetwork.PublicIPAddressesClientListResponse{
+				PublicIPAddressListResult: armnetwork.PublicIPAddressListResult{Value: page}}, nil)
+			return
+		},
+		Get: func(_ context.Context, _, name string, _ *armnetwork.PublicIPAddressesClientGetOptions) (
+			resp azfake.Responder[armnetwork.PublicIPAddressesClientGetResponse], errResp azfake.ErrorResponder) {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			ip, ok := w.ips[name]
+			if !ok {
+				errResp.SetResponseError(http.StatusNotFound, "NotFound")
+				return
+			}
+			resp.SetResponse(http.StatusOK, armnetwork.PublicIPAddressesClientGetResponse{PublicIPAddress: ip}, nil)
+			return
+		},
+		BeginDelete: func(_ context.Context, _, name string, _ *armnetwork.PublicIPAddressesClientBeginDeleteOptions) (
+			resp azfake.PollerResponder[armnetwork.PublicIPAddressesClientDeleteResponse], errResp azfake.ErrorResponder) {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			w.deletedIPs = append(w.deletedIPs, name)
+			delete(w.ips, name)
+			resp.SetTerminalResponse(http.StatusOK, armnetwork.PublicIPAddressesClientDeleteResponse{}, nil)
+			return
+		},
+	}
 	cred := &azfake.TokenCredential{}
 	vms, err := armcompute.NewVirtualMachinesClient(cloud.SubscriptionID, cred, &arm.ClientOptions{
 		ClientOptions: policy.ClientOptions{Transport: computefake.NewVirtualMachinesServerTransport(&vmServer)}})
@@ -175,7 +235,12 @@ func newProvider(t *testing.T, shape Shape) (*Provider, *azureWorld) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := &Provider{cloud: cloud, shape: shape, instance: "ci", pool: "build", vms: vms, nics: nics,
+	ips, err := armnetwork.NewPublicIPAddressesClient(cloud.SubscriptionID, cred, &arm.ClientOptions{
+		ClientOptions: policy.ClientOptions{Transport: networkfake.NewPublicIPAddressesServerTransport(&ipServer)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &Provider{cloud: cloud, shape: shape, instance: "ci", pool: "build", vms: vms, nics: nics, ips: ips,
 		now: func() time.Time { return now }}
 	return p, w
 }
@@ -357,5 +422,124 @@ func TestDelete(t *testing.T) {
 	w.vms["other"] = armcompute.VirtualMachine{Name: new("other"), Tags: map[string]*string{TagInstance: new("x")}}
 	if err := p.Delete(context.Background(), "other"); err == nil {
 		t.Error("deleted a VM of another installation")
+	}
+}
+
+func TestPublicIPIsMadeWithTheMachineAndGoesWithItsNetworkInterface(t *testing.T) {
+	s := shape
+	s.PublicIP = true
+	p, w := newProvider(t, s)
+	if err := create(t, p, "ci-build-a"); err != nil {
+		t.Fatal(err)
+	}
+	ip, ok := w.ips["ci-build-a-ip"]
+	if !ok {
+		t.Fatalf("no public IP address: %v", w.ips)
+	}
+	switch {
+	case *ip.SKU.Name != armnetwork.PublicIPAddressSKUNameStandard ||
+		*ip.Properties.PublicIPAllocationMethod != armnetwork.IPAllocationMethodStatic ||
+		*ip.Properties.PublicIPAddressVersion != armnetwork.IPVersionIPv4:
+		t.Errorf("public IP address %+v %+v", ip.SKU, ip.Properties)
+	case !p.owns(ip.Tags) || *ip.Tags[TagCreatedAt] != now.Format(time.RFC3339):
+		t.Errorf("public IP address tags %v", ip.Tags)
+	}
+	ref := w.nics["ci-build-a-nic"].Properties.IPConfigurations[0].Properties.PublicIPAddress
+	if ref == nil || *ref.ID != *ip.ID || *ref.Properties.DeleteOption != armnetwork.DeleteOptionsDelete {
+		t.Errorf("network interface's public IP address %+v", ref)
+	}
+}
+
+func TestPublicIPLeftWhenItsMachineCannotBeMade(t *testing.T) {
+	s := shape
+	s.PublicIP = true
+	p, w := newProvider(t, s)
+
+	// the network interface is refused: the address made for it goes at once
+	w.nicErr = []string{"InvalidParameter"}
+	if err := create(t, p, "ci-build-a"); err == nil || errors.Is(err, provider.ErrCapacity) {
+		t.Fatalf("error %v, want a plain failure", err)
+	}
+	if len(w.ips) != 0 || len(w.deletedIPs) != 1 {
+		t.Errorf("public IP address left behind: %v", w.ips)
+	}
+
+	// the region's public IP quota is spent: the pool waits, nothing is made
+	w.ipErr = []string{"PublicIPCountLimitReached"}
+	if err := create(t, p, "ci-build-b"); !errors.Is(err, provider.ErrCapacity) {
+		t.Fatalf("error %v, want ErrCapacity", err)
+	}
+	if len(w.ips) != 0 || len(w.nics) != 0 || len(w.created) != 0 {
+		t.Errorf("made %v %v %v", w.ips, w.nics, w.created)
+	}
+}
+
+func TestListAndDeletePublicIPsLeftWithoutTheirMachine(t *testing.T) {
+	s := shape
+	s.PublicIP = true
+	p, w := newProvider(t, s)
+	if err := create(t, p, "ci-build-run"); err != nil {
+		t.Fatal(err)
+	}
+	w.views["ci-build-run"] = "PowerState/running"
+	// a VM's network interface gone first; addresses whose machine never got further (matchstick stopped between
+	// them): one just made, one old, one Azure is deleting; and another installation's
+	delete(w.nics, "ci-build-run-nic")
+	w.nics["ci-build-nic-only-nic"] = armnetwork.Interface{Name: new("ci-build-nic-only-nic"), Tags: p.tags(now.Add(-time.Hour), now, false)}
+	w.ips["ci-build-nic-only-ip"] = armnetwork.PublicIPAddress{Name: new("ci-build-nic-only-ip"), Tags: p.tags(now.Add(-time.Hour), now, false)}
+	w.ips["ci-build-young-ip"] = armnetwork.PublicIPAddress{Name: new("ci-build-young-ip"), Tags: p.tags(now.Add(-time.Minute), now, false)}
+	w.ips["ci-build-old-ip"] = armnetwork.PublicIPAddress{Name: new("ci-build-old-ip"), Tags: p.tags(now.Add(-time.Hour), now, false)}
+	w.ips["ci-build-going-ip"] = armnetwork.PublicIPAddress{Name: new("ci-build-going-ip"), Tags: p.tags(now.Add(-time.Hour), now, false),
+		Properties: &armnetwork.PublicIPAddressPropertiesFormat{ProvisioningState: new(armnetwork.ProvisioningStateDeleting)}}
+	w.ips["other-ip"] = armnetwork.PublicIPAddress{Name: new("other-ip"), Tags: map[string]*string{TagInstance: new("x"), TagPool: new("build")}}
+
+	got, err := p.List(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	states := map[string]plan.MachineState{}
+	for _, m := range got {
+		if _, dup := states[m.Name]; dup {
+			t.Errorf("%s listed twice", m.Name)
+		}
+		states[m.Name] = m.State
+	}
+	want := map[string]plan.MachineState{
+		"ci-build-run": plan.Running, "ci-build-nic-only": plan.Failed,
+		"ci-build-young": plan.Pending, "ci-build-old": plan.Failed, "ci-build-going": plan.Deleting,
+	}
+	if len(states) != len(want) {
+		t.Errorf("machines %v, want %v", states, want)
+	}
+	for name, st := range want {
+		if states[name] != st {
+			t.Errorf("%s: %s, want %s", name, states[name], st)
+		}
+	}
+
+	// the VM, then the network interface (which Azure deletes with its address), then an address left alone
+	if err := p.Delete(context.Background(), "ci-build-nic-only"); err != nil || len(w.deletedNICs) != 1 || len(w.deletedIPs) != 0 {
+		t.Fatalf("network interface first: %v %v %v", err, w.deletedNICs, w.deletedIPs)
+	}
+	if err := p.Delete(context.Background(), "ci-build-old"); err != nil || len(w.deletedIPs) != 1 {
+		t.Fatalf("address left alone: %v %v", err, w.deletedIPs)
+	}
+	if err := p.Delete(context.Background(), "ci-build-old"); err != nil || len(w.deletedIPs) != 1 {
+		t.Errorf("deleting what is gone: %v %v", err, w.deletedIPs)
+	}
+	if err := p.Delete(context.Background(), "other"); err == nil {
+		t.Error("deleted another installation's address")
+	}
+}
+
+func TestPoolWithoutPublicIPsNeverReadsThem(t *testing.T) {
+	p, w := newProvider(t, shape)
+	w.ips["ci-build-old-ip"] = armnetwork.PublicIPAddress{Name: new("ci-build-old-ip"), Tags: p.tags(now.Add(-time.Hour), now, false)}
+	got, err := p.List(context.Background())
+	if err != nil || len(got) != 0 {
+		t.Errorf("machines %v, %v", got, err)
+	}
+	if err := p.Delete(context.Background(), "ci-build-old"); err != nil || len(w.deletedIPs) != 0 {
+		t.Errorf("deleted %v, %v", w.deletedIPs, err)
 	}
 }

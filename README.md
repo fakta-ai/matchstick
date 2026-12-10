@@ -18,8 +18,9 @@ It creates the runners as Azure virtual machines and registers them with GitHub 
 - Several pools in one process, each with its own labels, VM size, image, identity (or none), maximum number of
   machines, idle spares (kept at all times, or only while jobs come and for a set time after the last) and maximum
   lifetime.
-- Azure Linux VMs from a Compute Gallery image, with a private address only, an optional ephemeral OS disk on the
-  VM's local storage, and Spot priority that falls back to regular priority when Spot has no capacity.
+- Azure Linux VMs from a Compute Gallery image, with a private address and an optional public address of their own
+  (closed to inbound traffic), an optional ephemeral OS disk on the VM's local storage, and Spot priority that falls
+  back to regular priority when Spot has no capacity.
 - No secret in the VMs' settings: each VM claims its runner registration from matchstick, proving which VM it is with
   Azure's signed attested document, and gets it once.
 - GitHub organisations and repositories with a GitHub App or a token, and enterprises with a token, on github.com,

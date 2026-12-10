@@ -81,10 +81,11 @@ vault by the External Secrets Operator or the Secrets Store CSI driver's Secret 
 | Field | Meaning |
 |---|---|
 | `subscriptionID`, `resourceGroup`, `location` | where VMs and network interfaces are created |
-| `subnetID` | the subnet's resource ID; machines get a private address there and no public one |
+| `subnetID` | the subnet's resource ID; machines get a private address there, and a public one only in pools with `azure.publicIP` |
 
 matchstick's identity needs, on the resource group: create, read and delete VMs, their OS disks and network
-interfaces; on the subnet: join (`Microsoft.Network/virtualNetworks/subnets/join/action`); on the image: read; on each
+interfaces, and, for pools with `azure.publicIP`, public IP addresses and joining them to network interfaces; on the
+subnet: join (`Microsoft.Network/virtualNetworks/subnets/join/action`); on the image: read; on each
 pool's identity: assign (`Microsoft.ManagedIdentity/userAssignedIdentities/assign/action`). Reading a VM is also how a
 claim is matched to it. [setup.md](setup.md#role) lists the exact actions as a custom role. The built-in roles
 Virtual Machine Contributor and Network Contributor on the resource group also cover the group's part.
@@ -108,7 +109,26 @@ Virtual Machine Contributor and Network Contributor on the resource group also c
 | `azure.osDiskSizeGB` | the image's | the OS disk's size |
 | `azure.spot` | false | Spot priority (evicted VMs are deleted), regular priority for 30 minutes after Spot has no capacity |
 | `azure.acceleratedNetworking` | false | accelerated networking on the network interface |
+| `azure.publicIP` | false | a public IPv4 address of the machine's own ([public addresses](#public-addresses)) |
 | `azure.customData` | none | a file whose contents become the VM's custom data, such as a cloud-init configuration |
+
+### Public addresses
+
+With `azure.publicIP`, each machine gets a Standard static public IPv4 address `<name>-ip` of its own, created before
+its network interface and attached to it, which reaches the internet through it. Use it when the subnet has no other
+way out (no NAT gateway, firewall or load balancer outbound rule): Azure's implicit default outbound access for VMs
+without one is not guaranteed and can leave a new VM without outbound connectivity, and such a machine's runner never
+comes online.
+
+- Inbound stays closed: a Standard public address admits no inbound traffic unless a network security group on the
+  subnet or the network interface allows it. Keep any security group's inbound rules to the virtual network.
+- The address is deleted with the network interface, which is deleted with the VM. An address left without its
+  network interface (matchstick stopped between creating the two, or the interface was refused) is pending for two
+  minutes, then failed and deleted like a network interface left without its VM.
+- The pool holds at most `maximum` addresses, so the region's public IP address quota (Standard, per subscription)
+  must cover the sum of the `maximum` of every pool with `azure.publicIP`. A refusal for that quota pauses the pool's
+  creation as other capacity refusals do.
+- Each address bills by the hour while it exists, as long as its machine.
 
 ### Spares and the idle timeout
 

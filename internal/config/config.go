@@ -114,6 +114,8 @@ type AzurePool struct {
 	Spot bool `json:"spot,omitempty"`
 	// AcceleratedNetworking enables it on the network interface.
 	AcceleratedNetworking bool `json:"acceleratedNetworking,omitempty"`
+	// PublicIP gives each machine a Standard static public IPv4 address of its own, deleted with the machine.
+	PublicIP bool `json:"publicIP,omitempty"`
 	// CustomData is a file whose contents become the VM's custom data, such as a cloud-init configuration.
 	CustomData string `json:"customData,omitempty"`
 }

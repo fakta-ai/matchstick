@@ -95,23 +95,29 @@ file itself.
 
 ## Azure
 
-Per machine: a network interface `<name>-nic` in the configured subnet with a private address only, then a VM
+Per machine: with the pool's `publicIP`, a Standard static public IPv4 address `<name>-ip`; a network interface
+`<name>-nic` in the configured subnet with a private address and that public address, set to be deleted with the
+interface; then a VM
 `<name>` from the pool's Compute Gallery image, with the machine's bootstrap (see [Claims](#claims)) as user data
 (base64), the OS disk and network interface set to be deleted with the VM, boot diagnostics on, and a throwaway SSH key
-(Azure requires a login; its private half is discarded). Both carry the tags `matchstick-instance`, `matchstick-pool`,
+(Azure requires a login; its private half is discarded). All of them carry the tags `matchstick-instance`, `matchstick-pool`,
 `matchstick-created-at`, `matchstick-expires-at` and `matchstick-priority`; the instance and pool tags decide
 ownership. Nothing secret goes into any of the VM's settings.
 
 - Pool options: VM size, image, a user-assigned identity or none, an ephemeral OS disk (`ResourceDisk`, `CacheDisk`
-  or `NvmeDisk`), OS disk size, Spot, accelerated networking, a custom-data file (such as cloud-init).
+  or `NvmeDisk`), OS disk size, Spot, accelerated networking, a public address, a custom-data file (such as
+  cloud-init).
 - `Create` waits up to a minute for the VM's allocation. Quota and allocation failures (`QuotaExceeded`,
   `SkuNotAvailable`, `AllocationFailed`, `ZonalAllocationFailed`, `Overconstrained*`, and `OperationNotAllowed` naming a
-  quota) are `ErrCapacity`. A Spot VM without capacity is reported as a plain failure and the pool uses regular
-  priority for 30 minutes. A VM Azure refused outright takes its network interface with it.
+  quota, and `PublicIPCountLimitReached`) are `ErrCapacity`. A Spot VM without capacity is reported as a plain failure and the pool uses regular
+  priority for 30 minutes. A VM Azure refused outright takes its network interface with it, and a network interface
+  Azure refused takes the public address made for it.
 - `List` reads the group's VMs and, for those provisioned, their power state: running is running; stopping, stopped,
   deallocating and deallocated are stopped; provisioning failed is failed; deleting is deleting; anything else is
-  pending. A network interface without its VM is pending for two minutes, then failed.
-- `Delete` starts the VM's deletion, or the network interface's if no VM is left, and returns once Azure accepts it.
+  pending. A network interface without its VM, and in pools with public addresses a public address without its VM
+  and network interface, is pending for two minutes, then failed.
+- `Delete` starts the VM's deletion, or the network interface's if no VM is left, or the public address's if neither
+  is left, and returns once Azure accepts it.
 - Sign-in: workload identity, then a managed identity, then the Azure CLI. No client secret.
 - `Identify` checks an attested document (see [Claims](#claims)).
 

@@ -21,6 +21,8 @@ type Runners struct {
 	failures map[string][]error
 	// listed is the status List shows instead of a runner's own, by name (Misreport).
 	listed map[string]status
+	// beforeRemove runs as a removal reaches GitHub, before it answers (BeforeRemove).
+	beforeRemove func(name string)
 }
 
 type status struct{ online, busy bool }
@@ -85,8 +87,22 @@ func (r *Runners) List(context.Context) ([]plan.Runner, error) {
 	return runners, nil
 }
 
+// BeforeRemove makes each later Remove call f with the runner's name before it answers: what happens meanwhile, such
+// as the runner's job starting or completing, decides the answer.
+func (r *Runners) BeforeRemove(f func(name string)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.beforeRemove = f
+}
+
 // Remove removes a registration, refusing busy runners as GitHub does.
 func (r *Runners) Remove(_ context.Context, id int64) error {
+	r.mu.Lock()
+	hook, name := r.beforeRemove, r.runners[id].Name
+	r.mu.Unlock()
+	if hook != nil {
+		hook(name)
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if err := r.failure("remove"); err != nil {

@@ -73,11 +73,10 @@ type Observation struct {
 	// Started is when the pool's process started. A machine created before it stands for a job the process did not
 	// see: the pool had a job, or kept its spares, when that machine was created.
 	Started time.Time `json:"started,omitzero"`
-	// Deregistered is when the pool's process first saw each running machine whose runner's job had ended: without its
-	// runner's registration, or with its runner listed online and idle after taking a job (JobTaken). GitHub removes a
-	// just-in-time runner's registration when its job ends, and can list the runner online and idle for a moment
-	// before; such a machine has run its job and is on its way to power off. A running machine whose job ended that is
-	// missing here counts from its creation.
+	// Deregistered is when the pool's process first saw each running machine without its runner's registration.
+	// GitHub removes a just-in-time runner's registration when its job ends, so such a machine has run its job and is
+	// on its way to power off. A running machine without its registration that is missing here counts from its
+	// creation, or from its job's completion (JobCompleted) if that was earlier.
 	Deregistered map[string]time.Time `json:"deregistered,omitempty"`
 	// LastOnline is when the pool's process last saw each machine's runner online or busy, or GitHub refuse to remove
 	// its registration because the runner is running a job. GitHub's runner list can show a runner offline and idle
@@ -85,9 +84,14 @@ type Observation struct {
 	// missing here has not been seen so by this process.
 	LastOnline map[string]time.Time `json:"lastOnline,omitempty"`
 	// JobTaken is when the pool's process first learned that each machine's runner had taken a job: listed busy, or
-	// named by GitHub's message that a job started or completed on it. A just-in-time runner runs one job, so its
-	// machine never serves another. A machine missing here has not been seen so by this process.
+	// named by GitHub's message that a job started or completed on it. A just-in-time runner runs one job, so such a
+	// runner is never an idle one, whatever GitHub lists: GitHub can list a runner online and idle while its job
+	// starts, and for a moment after it completes. A machine missing here has not been seen so by this process.
 	JobTaken map[string]time.Time `json:"jobTaken,omitempty"`
+	// JobCompleted is when the pool's process received GitHub's message that the job of each machine's runner
+	// completed. Its machine serves nothing more and is on its way to power off, while GitHub may still list its
+	// registration. A machine missing here has not been seen so by this process.
+	JobCompleted map[string]time.Time `json:"jobCompleted,omitempty"`
 }
 
 // SparesReason says why the pool keeps the spares it keeps now.
@@ -154,8 +158,7 @@ type Reason string
 
 const (
 	// Finished means the machine stopped or failed, or its runner's job ended (GitHub removed its registration, or
-	// lists the runner online and idle after its job) and the machine has not stopped within the registration timeout
-	// since.
+	// sent the message that the job completed) and the machine has not stopped within the registration timeout since.
 	Finished Reason = "finished"
 	// Expired means the machine outlived the pool's maximum lifetime.
 	Expired Reason = "expired"
@@ -229,14 +232,20 @@ func Decide(o Observation, l Limits) Decision {
 			deletion.Reason = Finished
 		case !m.ExpiresAt.IsZero() && !o.Now.Before(m.ExpiresAt):
 			deletion.Reason = Expired
-		case o.Runners != nil && m.State == Running && (!registered || jobEnded(o, r)):
+		case o.Runners != nil && m.State == Running && !registered:
 			// Its job ended: wait for the image to power the machine off, for at most the registration timeout. It
-			// counts toward the maximum (Present) but serves nothing: no job, no spare, no surplus. A runner still
-			// listed may be running its job after all, so its deletion is guarded.
+			// counts toward the maximum (Present) but serves nothing: no job, no spare, no surplus.
 			if o.Now.Sub(deregisteredAt(o, m)) <= timeout {
 				continue
 			}
-			deletion.Reason, deletion.Guarded = Finished, registered
+			deletion.Reason = Finished
+		case m.State == Running && completed(o, m):
+			// Its job completed while GitHub still lists its registration: the same wait from the completion. GitHub
+			// refuses to remove the registration of a runner running a job, so the deletion is guarded.
+			if o.Runners == nil || o.Now.Sub(o.JobCompleted[m.Name]) <= timeout {
+				continue
+			}
+			deletion.Reason, deletion.Guarded = Finished, true
 		case o.Runners != nil && (!registered || !r.Online && !r.Busy) && o.Now.Sub(lastOnline(o, m)) > timeout:
 			// Not online for the registration timeout: since its creation if never seen online, unregistered, else
 			// since it was last seen so. GitHub's runner list can show a runner offline and idle while it runs a
@@ -271,7 +280,7 @@ func Decide(o Observation, l Limits) Decision {
 	if surplus := len(serving) - d.Wanted; surplus > 0 {
 		var idle []Machine
 		for _, m := range serving {
-			if r, ok := runners[m.Name]; ok && r.Online && !r.Busy {
+			if _, took := o.JobTaken[m.Name]; !took && runners[m.Name].Online && !runners[m.Name].Busy {
 				idle = append(idle, m)
 			}
 		}
@@ -295,38 +304,40 @@ func Decide(o Observation, l Limits) Decision {
 	return d
 }
 
-// deregisteredAt is when the pool first saw the running machine m without its registration, or m's creation if the
-// observation doesn't say.
+// deregisteredAt is when the running machine m's job ended, as far as the observation says: when the pool first saw it
+// without its registration, or its job's completion if that was earlier, or m's creation if it says neither.
 func deregisteredAt(o Observation, m Machine) time.Time {
-	if at, ok := o.Deregistered[m.Name]; ok {
+	at, ok := o.Deregistered[m.Name]
+	if done, completed := o.JobCompleted[m.Name]; completed && (!ok || done.Before(at)) {
+		return done
+	}
+	if ok {
 		return at
 	}
 	return m.CreatedAt
 }
 
-// jobEnded says whether the registered runner r has run its one job: it took a job and is listed online and idle.
-// GitHub lists a just-in-time runner so for a moment after its job completes, before it removes the registration.
-func jobEnded(o Observation, r Runner) bool {
-	_, took := o.JobTaken[r.Name]
-	return took && r.Online && !r.Busy
+// completed says whether the pool received the message that the job of m's runner completed.
+func completed(o Observation, m Machine) bool {
+	_, done := o.JobCompleted[m.Name]
+	return done
 }
 
-// Deregistered returns when each running machine the observation lists with its job ended (without its runner's
-// registration, or with its runner listed online and idle after taking a job) was first seen so: its time in since,
-// or now for one seen so for the first time. Other machines, and those no longer listed, are left out. Without the
-// runner list it returns since unchanged, as nothing can be told.
+// Deregistered returns when each running machine the observation lists without its runner's registration was first
+// seen so: its time in since, or now for one seen so for the first time. Machines with their registration, not
+// running, or no longer listed are left out. Without the runner list it returns since unchanged, as nothing can be
+// told.
 func Deregistered(since map[string]time.Time, o Observation) map[string]time.Time {
 	if o.Runners == nil {
 		return since
 	}
-	runners := make(map[string]Runner, len(o.Runners))
+	registered := make(map[string]bool, len(o.Runners))
 	for _, r := range o.Runners {
-		runners[r.Name] = r
+		registered[r.Name] = true
 	}
 	deregistered := map[string]time.Time{}
 	for _, m := range o.Machines {
-		r, registered := runners[m.Name]
-		if m.State != Running || registered && !jobEnded(o, r) {
+		if m.State != Running || registered[m.Name] {
 			continue
 		}
 		first, seen := since[m.Name]
@@ -339,12 +350,9 @@ func Deregistered(since map[string]time.Time, o Observation) map[string]time.Tim
 }
 
 // JobTaken returns when each machine the observation lists was first known to have taken a job: its time in since,
-// or now for one whose runner is listed busy for the first time. Machines no longer listed are left out. Without the
-// runner list it returns since unchanged.
+// or now for one whose runner is listed busy for the first time. Machines no longer listed are left out, also when the
+// runner list could not be read.
 func JobTaken(since map[string]time.Time, o Observation) map[string]time.Time {
-	if o.Runners == nil {
-		return since
-	}
 	busy := make(map[string]bool, len(o.Runners))
 	for _, r := range o.Runners {
 		busy[r.Name] = r.Busy
@@ -358,6 +366,17 @@ func JobTaken(since map[string]time.Time, o Observation) map[string]time.Time {
 		}
 	}
 	return taken
+}
+
+// JobCompleted returns the times in since of the machines the observation lists.
+func JobCompleted(since map[string]time.Time, o Observation) map[string]time.Time {
+	kept := map[string]time.Time{}
+	for _, m := range o.Machines {
+		if at, ok := since[m.Name]; ok {
+			kept[m.Name] = at
+		}
+	}
+	return kept
 }
 
 // lastOnline is when the pool last saw m's runner online or busy, or m's creation if it has not.

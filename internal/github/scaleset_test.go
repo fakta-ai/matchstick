@@ -342,8 +342,8 @@ func TestListenReportsHowLongEachStartedJobWaited(t *testing.T) {
 	}
 }
 
-// A runner whose job completed can still be listed online and idle: the pool hears which runners took jobs before the
-// demand that starts its round.
+// A runner whose job started or completed can be listed online and idle: the pool hears of it before the demand that
+// starts its round.
 func TestListenNamesTheRunnersOfStartedAndCompletedJobsBeforeTheDemand(t *testing.T) {
 	f := newFakeGitHub(t)
 	f.addScaleSet("ci-build", nil, nil)
@@ -354,8 +354,8 @@ func TestListenNamesTheRunnersOfStartedAndCompletedJobsBeforeTheDemand(t *testin
 		completed: []string{"ci-build-a"}}
 	f.waitForPolls(2)
 	stop()
-	want := []string{"demand 0", "taken ci-build-b", "taken ci-build-a", "demand 1"}
-	if got := f.log("demand", "taken"); !slices.Equal(got, want) {
+	want := []string{"demand 0", "taken ci-build-b", "completed ci-build-a", "demand 1"}
+	if got := f.log("demand", "taken", "completed"); !slices.Equal(got, want) {
 		t.Errorf("got  %q\nwant %q", got, want)
 	}
 }

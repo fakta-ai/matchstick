@@ -61,12 +61,12 @@ does the rest.
   GitHub says is running a job: matchstick removes the registration first, which GitHub refuses while a job runs,
   whatever its runner list shows.
 - A VM whose runner's job has ended is left to power off: matchstick sees the job end as its registration gone, or as
-  a job-started or job-completed message (or a busy listing) for its runner followed by GitHub listing that runner
-  online and idle, which GitHub does for a moment after a job completes. matchstick deletes the VM at its next round
-  once it stops, or once the pool's `registrationTimeout` has passed since matchstick first saw its job ended, however
-  long the job ran; while the registration is still there, it removes it first, which GitHub refuses while a job runs.
-  After a matchstick restart, a runner listed online and idle whose job completed just before is taken for an idle one
-  until GitHub removes its registration.
+  GitHub's message that the job completed, while GitHub may still list the runner online and idle. matchstick deletes
+  the VM at its next round once it stops, or once the pool's `registrationTimeout` has passed since the job ended,
+  however long the job ran; while the registration is still listed, it removes it first, which GitHub refuses while a
+  job runs. A runner that took a job (a job-started or job-completed message names it, or GitHub listed it busy) is
+  never taken for an idle one, whatever GitHub lists. After a matchstick restart, a runner listed online and idle
+  whose job completed just before is taken for an idle one until GitHub removes its registration.
 - A VM older than the pool's `maxLifetime` is deleted whatever it is doing.
 - matchstick holds a VM's configuration in memory only. If it restarts before the VM has claimed, the VM's claim fails
   and the VM powers off; matchstick deletes it and creates a replacement if jobs need one.

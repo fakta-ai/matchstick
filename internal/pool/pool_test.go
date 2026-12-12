@@ -805,8 +805,8 @@ func TestScaleDownKeepsTheMachineIfTheRegistrationCannotBeRemoved(t *testing.T) 
 
 // GitHub can list a just-in-time runner online and idle for a moment after its job completes, before it removes the
 // registration, and the demand that falls with the job starts a round at once. The pool knows the runner took a job,
-// from the runner list or from the listener's messages, so its machine is left to power off, as one without its
-// registration is; a runner that never took a job is still reclaimed.
+// from the runner list or from the listener's messages, so its machine is never surplus; a runner that never took a
+// job is still reclaimed.
 func TestARunnerWhoseJobJustCompletedIsNoSurplusWhileGitHubStillListsItIdle(t *testing.T) {
 	for _, learned := range []string{"runner list", "messages"} {
 		t.Run(learned, func(t *testing.T) {
@@ -821,7 +821,7 @@ func TestARunnerWhoseJobJustCompletedIsNoSurplusWhileGitHubStillListsItIdle(t *t
 				w.round() // the pool sees it busy
 			} else {
 				w.pool.JobTaken(used) // the job started, and completed before a round listed it busy
-				w.pool.JobTaken(used)
+				w.pool.JobCompleted(used)
 			}
 			w.runners.SetRunner(used, true, false) // completed, still listed
 			w.pool.SetDemand(0)                    // the other job was cancelled before it started
@@ -829,9 +829,6 @@ func TestARunnerWhoseJobJustCompletedIsNoSurplusWhileGitHubStillListsItIdle(t *t
 			if names := w.names(); !slices.Equal(names, []string{used}) {
 				t.Fatalf("machines = %v, want %s alone: its job's machine powers off, %s, which ran nothing, goes",
 					names, used, unused)
-			}
-			if got := w.counter(w.metrics.Deletions, "surplus"); got != 1 {
-				t.Errorf("surplus deletions = %v, want 1", got)
 			}
 			w.clock.advance(30 * time.Second)
 			w.round() // a periodic round while GitHub still lists it
@@ -851,28 +848,127 @@ func TestARunnerWhoseJobJustCompletedIsNoSurplusWhileGitHubStillListsItIdle(t *t
 	}
 }
 
-// A runner that took a job and is listed online and idle for longer than the registration timeout is deleted as
-// finished, its registration removed first, so a runner still running its job whatever the list says is kept.
-func TestARunnerListedIdleAfterItsJobIsDeletedAsFinishedAfterTheTimeout(t *testing.T) {
+// removals counts the registration removals the pool asks GitHub for.
+func (w *world) removals() *int {
+	var mu sync.Mutex
+	n := new(int)
+	w.runners.BeforeRemove(func(string) {
+		mu.Lock()
+		*n++
+		mu.Unlock()
+	})
+	return n
+}
+
+// A long job that GitHub lists online and idle while it runs, then completes with its registration still listed: the
+// machine is left alone while the job runs, however long, and gets the registration timeout from the completion to
+// power off before it is deleted as finished.
+func TestAMachineGetsTheRegistrationTimeoutFromItsJobsCompletionToPowerOff(t *testing.T) {
 	w := newWorld(t)
+	asked := w.removals()
 	w.pool.SetDemand(1)
 	w.round()
 	w.boot()
-	name := w.startJob()
-	w.round()
-	w.runners.Misreport(name, true, false) // listed idle while it runs its job
-	w.pool.SetDemand(0)
-	w.round()
-	w.clock.advance(11 * time.Minute)
-	w.round()
-	w.expectMachines(1) // GitHub refused: the runner is running a job
+	name := w.names()[0]
+	w.pool.JobTaken(name)
+	w.runners.SetRunner(name, true, true)
+	w.runners.Misreport(name, true, false) // listed idle while it runs
+	for range 80 {                         // 40 minutes
+		w.clock.advance(30 * time.Second)
+		w.round()
+	}
+	w.expectMachines(1)
 
-	w.runners.SetRunner(name, true, false) // its job ended; the registration stays
+	w.runners.SetRunner(name, true, false) // completed; GitHub still lists it
+	w.pool.JobCompleted(name)
+	w.pool.SetDemand(0)
+	for range 20 { // the image's post-job work: within the registration timeout
+		w.round()
+		w.clock.advance(30 * time.Second)
+	}
+	w.expectMachines(1)
+	if *asked != 0 {
+		t.Fatalf("removals asked = %d before the registration timeout from the completion, want 0", *asked)
+	}
+	w.clock.advance(30 * time.Second)
 	w.round()
 	w.expectMachines(0)
 	w.expectRunners(0)
 	if got := w.counter(w.metrics.Deletions, "finished"); got != 1 {
 		t.Errorf("finished deletions = %v, want 1", got)
+	}
+}
+
+// A completion GitHub contradicts (it refuses the removal: the runner runs a job) is dropped: the machine is not
+// asked about again on that account, and is left until its registration goes.
+func TestACompletionGitHubContradictsIsDropped(t *testing.T) {
+	w := newWorld(t)
+	asked := w.removals()
+	w.pool.SetDemand(1)
+	w.round()
+	w.boot()
+	name := w.startJob()
+	w.pool.JobCompleted(name) // a completion the runner's state contradicts
+	w.pool.SetDemand(0)
+	w.round()
+	w.clock.advance(11 * time.Minute)
+	w.round() // GitHub refuses
+	for range 10 {
+		w.clock.advance(30 * time.Second)
+		w.round()
+	}
+	w.expectMachines(1)
+	if *asked != 1 {
+		t.Errorf("removals asked = %d, want 1", *asked)
+	}
+	w.finishJob(name)
+	w.round()
+	w.expectMachines(0)
+}
+
+// A round decides on the runners it observed; GitHub answers the removal of an idle runner's registration later. If
+// meanwhile the runner took a job, GitHub refuses while the job runs, and accepts once it completed: then the machine
+// is in its post-job work, and is left to power off without its registration rather than deleted.
+func TestASurplusRunnerThatTakesAJobBeforeGitHubAnswersKeepsItsMachine(t *testing.T) {
+	for _, completed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("completed=%v", completed), func(t *testing.T) {
+			w := newWorld(t)
+			w.pool.SetDemand(2)
+			w.round()
+			w.boot()
+			names := w.names()
+			took, idle := names[0], names[1]
+			w.runners.BeforeRemove(func(name string) {
+				if name != took {
+					return
+				}
+				w.pool.JobTaken(took)
+				w.runners.SetRunner(took, true, !completed)
+				if completed {
+					w.pool.JobCompleted(took)
+				}
+			})
+			w.pool.SetDemand(0)
+			w.round()
+			if names := w.names(); !slices.Equal(names, []string{took}) {
+				t.Fatalf("machines = %v, want %s alone", names, took)
+			}
+			if got := w.counter(w.metrics.Deletions, "surplus"); got != 1 {
+				t.Errorf("surplus deletions = %v, want 1 (%s)", got, idle)
+			}
+			w.runners.BeforeRemove(nil)
+			// Its job's end, as each case has it: the registration gone; then the machine powers off.
+			w.runners.Finish(took)
+			w.clock.advance(time.Minute)
+			w.round()
+			w.expectMachines(1)
+			w.machines.SetState(took, plan.Stopped)
+			w.round()
+			w.expectMachines(0)
+			if got := w.counter(w.metrics.Deletions, "finished"); got != 1 {
+				t.Errorf("finished deletions = %v, want 1", got)
+			}
+		})
 	}
 }
 

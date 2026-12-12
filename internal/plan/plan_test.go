@@ -190,24 +190,49 @@ func TestDecide(t *testing.T) {
 			want: Decision{Serving: 2, Present: 2},
 		},
 		{
-			// GitHub lists a just-in-time runner online and idle for a moment after its job completes.
-			name: "surplus never takes a runner listed idle after its job: it waits to power off, serving nothing",
+			// GitHub can list a runner online and idle as its job starts, or runs, or just completed.
+			name: "surplus never takes a runner that took a job, however it is listed",
 			obs: Observation{Now: now, Demand: new(0),
-				Machines: []Machine{machine("done", Running, 5*time.Minute), machine("unused", Running, time.Minute)},
-				Runners:  []Runner{runner(1, "done", 5*time.Minute, false), runner(2, "unused", time.Minute, false)},
-				JobTaken: map[string]time.Time{"done": ago(4 * time.Minute)}},
-			want: Decision{Present: 2,
+				Machines: []Machine{machine("took", Running, 5*time.Minute), machine("unused", Running, time.Minute)},
+				Runners:  []Runner{runner(1, "took", 5*time.Minute, false), runner(2, "unused", time.Minute, false)},
+				JobTaken: map[string]time.Time{"took": ago(4 * time.Minute)}},
+			want: Decision{Serving: 1, Present: 2,
 				Deletions: []Deletion{{Machine: "unused", Reason: Surplus, RunnerID: 2, Guarded: true}}},
 		},
 		{
-			name: "finished: a runner listed idle after its job past the registration timeout, guarded",
+			name: "a job that completed: its machine waits to power off from the completion, serving nothing",
+			obs: Observation{Now: now, Demand: new(1),
+				Machines: []Machine{machine("done", Running, time.Hour)},
+				Runners:  []Runner{runner(1, "done", time.Hour, false)},
+				// the job ran 50 minutes, and completed 9 minutes ago
+				JobTaken:     map[string]time.Time{"done": ago(59 * time.Minute)},
+				JobCompleted: map[string]time.Time{"done": ago(9 * time.Minute)}},
+			want: Decision{Create: 1, Wanted: 1, Present: 1},
+		},
+		{
+			name: "finished: still listed a registration timeout after its job completed, guarded",
 			obs: Observation{Now: now, Demand: new(0),
 				Machines:     []Machine{machine("done", Running, time.Hour)},
 				Runners:      []Runner{runner(1, "done", time.Hour, false)},
 				JobTaken:     map[string]time.Time{"done": ago(50 * time.Minute)},
-				Deregistered: map[string]time.Time{"done": ago(11 * time.Minute)}},
+				JobCompleted: map[string]time.Time{"done": ago(11 * time.Minute)}},
 			want: Decision{Present: 1,
 				Deletions: []Deletion{{Machine: "done", Reason: Finished, RunnerID: 1, Guarded: true}}},
+		},
+		{
+			name: "finished: without its registration, counted from its job's completion when that was earlier",
+			obs: Observation{Now: now, Demand: new(0), Runners: []Runner{},
+				Machines:     []Machine{machine("done", Running, time.Hour)},
+				JobCompleted: map[string]time.Time{"done": ago(11 * time.Minute)},
+				Deregistered: map[string]time.Time{"done": ago(time.Minute)}},
+			want: Decision{Present: 1, Deletions: []Deletion{{Machine: "done", Reason: Finished}}},
+		},
+		{
+			name: "without the runner list, a completed job's machine still serves nothing and is not deleted",
+			obs: Observation{Now: now, Demand: new(0),
+				Machines:     []Machine{machine("done", Running, time.Hour)},
+				JobCompleted: map[string]time.Time{"done": ago(11 * time.Minute)}},
+			want: Decision{Present: 1},
 		},
 		{
 			name: "drain: wants nothing, gives up idle runners, keeps busy ones",
@@ -304,16 +329,10 @@ func TestDeregistered(t *testing.T) {
 	o := Observation{Now: now,
 		Machines: []Machine{machine("seen", Running, time.Hour), machine("new", Running, time.Hour),
 			machine("registered", Running, time.Hour), machine("booting", Pending, time.Minute),
-			machine("stopped", Stopped, time.Hour), machine("done", Running, time.Hour),
-			machine("idle", Running, time.Hour), machine("listed-offline", Running, time.Hour)},
-		Runners: []Runner{runner(1, "registered", time.Hour, true), runner(2, "done", time.Hour, false),
-			runner(3, "idle", time.Hour, false), {ID: 4, Name: "listed-offline", CreatedAt: ago(time.Hour)}},
-		JobTaken: map[string]time.Time{"registered": ago(time.Hour), "done": ago(time.Hour),
-			"listed-offline": ago(time.Hour)}}
+			machine("stopped", Stopped, time.Hour)},
+		Runners: []Runner{runner(1, "registered", time.Hour, true)}}
 	since := map[string]time.Time{"seen": ago(5 * time.Minute), "registered": ago(time.Minute), "gone": ago(time.Hour)}
-	// Without its registration, or listed online and idle after its job: its job ended. Still busy, idle without
-	// having taken a job, or listed offline (GitHub can list a runner so while it runs its job): not.
-	want := map[string]time.Time{"seen": ago(5 * time.Minute), "new": now, "done": now}
+	want := map[string]time.Time{"seen": ago(5 * time.Minute), "new": now}
 	if got := Deregistered(since, o); !reflect.DeepEqual(got, want) {
 		t.Errorf("got %v, want %v", got, want)
 	}
@@ -324,7 +343,7 @@ func TestDeregistered(t *testing.T) {
 	}
 }
 
-func TestJobTaken(t *testing.T) {
+func TestJobTakenAndCompleted(t *testing.T) {
 	o := Observation{Now: now,
 		Machines: []Machine{machine("busy", Running, time.Hour), machine("told", Running, time.Hour),
 			machine("idle", Running, time.Minute), machine("ended", Running, time.Hour)},
@@ -335,11 +354,19 @@ func TestJobTaken(t *testing.T) {
 	// or no longer listed: left out.
 	want := map[string]time.Time{"busy": now, "told": ago(time.Minute), "ended": ago(time.Hour)}
 	if got := JobTaken(since, o); !reflect.DeepEqual(got, want) {
-		t.Errorf("got %v, want %v", got, want)
+		t.Errorf("taken: got %v, want %v", got, want)
 	}
+	// Completions come from messages alone: kept while their machines are listed.
+	completedWant := map[string]time.Time{"told": ago(time.Minute), "ended": ago(time.Hour)}
+	if got := JobCompleted(since, o); !reflect.DeepEqual(got, completedWant) {
+		t.Errorf("completed: got %v, want %v", got, completedWant)
+	}
+	// Without the runner list, both are still pruned by the machines listed, so neither grows while GitHub is down.
 	o.Runners = nil
-	if got := JobTaken(since, o); !reflect.DeepEqual(got, since) {
-		t.Errorf("without the runner list: got %v, want %v", got, since)
+	for _, record := range []func(map[string]time.Time, Observation) map[string]time.Time{JobTaken, JobCompleted} {
+		if got := record(since, o); !reflect.DeepEqual(got, completedWant) {
+			t.Errorf("without the runner list: got %v, want %v", got, completedWant)
+		}
 	}
 }
 

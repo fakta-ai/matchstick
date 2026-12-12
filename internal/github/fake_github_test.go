@@ -600,8 +600,11 @@ func (s *sink) SetDemand(n int) { s.record("demand", n) }
 
 func (s *sink) JobStarted(wait time.Duration) { s.record("started", int(wait.Seconds())) }
 
-func (s *sink) JobTaken(runner string) {
-	what := "taken"
+func (s *sink) JobTaken(runner string) { s.recordRunner("taken", runner) }
+
+func (s *sink) JobCompleted(runner string) { s.recordRunner("completed", runner) }
+
+func (s *sink) recordRunner(what, runner string) {
 	if s.pool != "" {
 		what += " " + s.pool
 	}

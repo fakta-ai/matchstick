@@ -5,6 +5,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-12
+
 ### Fixed
 
 - A machine whose runner has just completed its job is no longer deleted as `surplus` before its image powers it off.

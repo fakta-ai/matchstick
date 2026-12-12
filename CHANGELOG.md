@@ -18,6 +18,11 @@ versions follow [Semantic Versioning](https://semver.org/).
   deletion whose registration GitHub removed checks the record again before deleting the machine, so a runner that
   took a job after the round observed it keeps its machine to power off.
 
+### Security
+
+- Built with Go 1.27.5 and golang.org/x/net v0.64.0, which fix GO-2026-7038 (`encoding/json`), GO-2026-7049 and
+  GO-2026-7051 (`net/http`) and GO-2026-7052 (HTTP/2), each reachable from matchstick's HTTP clients and servers.
+
 ## [0.8.0] - 2026-12-10
 
 ### Added

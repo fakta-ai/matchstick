@@ -331,16 +331,13 @@ func (p *Pool) delete(ctx context.Context, d plan.Deletion) {
 		log.Info("runner took a job; keeping its machine")
 		return
 	}
+	removed := false
 	if d.RunnerID != 0 {
 		err := p.runners.Remove(ctx, d.RunnerID)
 		switch {
 		case err == nil:
+			removed = true
 			p.metrics.Removals.WithLabelValues(p.settings.Name, string(d.Reason)).Inc()
-			// Counted now: if the cloud fails to delete the machine, the next rounds see it running without its
-			// registration and delete it as finished.
-			if d.Reason == plan.Unregistered {
-				p.countUnregistered()
-			}
 		case d.Guarded && errors.Is(err, github.ErrJobRunning):
 			// Whatever GitHub's runner list says of it, the runner is online and running a job: it took one, and its
 			// job ends no earlier than now. Nothing is cleared: a completion that came meanwhile stays, the refusal
@@ -365,6 +362,12 @@ func (p *Pool) delete(ctx context.Context, d plan.Deletion) {
 	if p.heldByJob(d) {
 		log.Info("runner took a job; leaving its machine to power off")
 		return
+	}
+	// A machine whose runner never came online counts once nothing says its runner took a job: with its registration
+	// removed, now, so a machine the cloud then fails to delete still counts (the next rounds see it running without
+	// its registration and delete it as finished); without one, once it is deleted.
+	if removed && d.Reason == plan.Unregistered {
+		p.countUnregistered()
 	}
 	if err := p.machines.Delete(ctx, d.Machine); err != nil {
 		log.Warn("machine deletion failed", "error", err)

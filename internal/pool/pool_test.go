@@ -473,6 +473,39 @@ func TestMachinesThatNeverRegisterPauseCreation(t *testing.T) {
 	w.expectMachines(3)
 }
 
+// Runners that GitHub's list never showed online ran a short job after all: each job's completion arrives while GitHub
+// removes the registration. The machines are left to power off, and are no machines that never registered: creation
+// is not paused.
+func TestAJobCompletedDuringAnUnregisteredRemovalIsNoRegistrationFailure(t *testing.T) {
+	w := newWorld(t)
+	w.pool.SetDemand(3)
+	w.round()
+	for _, m := range w.machineList() {
+		w.machines.SetState(m.Name, plan.Running)
+	}
+	w.runners.AfterRemove(func(name string, err error) {
+		if err == nil {
+			w.pool.JobCompleted(name)
+		}
+	})
+	w.pool.SetDemand(0)
+	w.clock.advance(11 * time.Minute)
+	w.round()
+	w.expectMachines(3)
+	w.expectRunners(0)
+	if got := w.gauge(w.metrics.CreationPaused); got != 0 {
+		t.Errorf("creation paused = %v, want 0", got)
+	}
+	w.runners.AfterRemove(nil)
+	for _, m := range w.machineList() {
+		w.machines.SetState(m.Name, plan.Stopped) // they power off
+	}
+	w.pool.SetDemand(1)
+	w.round() // deletes them
+	w.round() // and, unpaused, creates for the next job
+	w.expectMachines(1)
+}
+
 func TestSuccessiveMachinesThatNeverConnectPauseCreation(t *testing.T) {
 	w := newWorld(t)
 	w.pool.SetDemand(1)

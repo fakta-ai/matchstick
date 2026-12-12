@@ -84,11 +84,12 @@ file itself.
   expires.
 - The listener (`ScaleSet.Listen`) holds the scale set's message session through the client's `listener` package.
   For each message it records `TotalAssignedJobs` as the pool's demand and acquires the jobs offered, unless the pool
-  drains (then it also tells GitHub its capacity is 0). For each job-started message that carries both times, it
-  reports to the pool how long the job waited between GitHub assigning it to the scale set and to a runner
-  (`matchstick_job_startup_seconds`). It never calls the cloud. A failed session, or a scale set not
-  yet ensured, is tried again after a backoff from 5 seconds to 2 minutes. The pool's `matchstick_listening` is 1 from
-  a session's opening until it ends, 0 otherwise.
+  drains (then it also tells GitHub its capacity is 0). Before the demand, it tells the pool the runner each
+  job-started and job-completed message names: that runner has taken its one job (`jobTaken`, below). For each
+  job-started message that carries both times, it reports to the pool how long the job waited between GitHub
+  assigning it to the scale set and to a runner (`matchstick_job_startup_seconds`). It never calls the cloud. A failed
+  session, or a scale set not yet ensured, is tried again after a backoff from 5 seconds to 2 minutes. The pool's
+  `matchstick_listening` is 1 from a session's opening until it ends, 0 otherwise.
 - If GitHub refuses a second message session for the same scale set (another copy holds it), that copy keeps retrying.
   Until it has a session it knows no demand, so it creates and scales down nothing; its rounds still apply the cleanup
   rules, repeating the other copy's deletions, which are idempotent.
@@ -262,12 +263,15 @@ The observation holds the current time, the pool's machines (name, state, creati
 registrations (id, name, creation time from the name, online, busy) or `null` when GitHub's list could not be read,
 its demand (jobs assigned, waiting or running) or `null` when unknown, whether the pool drains, whether creation is
 paused, when the process last saw the pool with a job (`lastActive`), when the process started (`started`), when it
-first saw each running machine without its runner's registration (`deregistered`), and when it last saw each
-machine's runner online or busy (`lastOnline`). The limits are the maximum number of machines, the number of idle
+first saw each running machine whose job ended (`deregistered`, below), when it last saw each machine's runner online
+or busy (`lastOnline`), and when it first learned each machine's runner had taken a job (`jobTaken`: listed busy, or
+named by a job-started or job-completed message). The limits are the maximum number of machines, the number of idle
 spares, the registration timeout, and the idle timeout.
 
 GitHub removes a just-in-time runner's registration when its job ends, so a running machine without its registration
-has run its job, however long that took, and is on its way to power off.
+has run its job, however long that took, and is on its way to power off. For a moment after the job completes, GitHub
+can still list the runner online and idle, and the demand that fell with the job starts a round at once: a runner in
+`jobTaken` listed online and idle has run its job too. `deregistered` is when the process first saw either.
 
 GitHub's runner list can show a runner offline and idle while it runs a job, for many minutes, while GitHub still
 refuses to remove its registration because the runner is running a job. So the list's status alone deletes no
@@ -276,7 +280,7 @@ online.
 
 | Rule | Condition | Action |
 |---|---|---|
-| finished | machine stopped or failed; or running without its registration for longer than the registration timeout since `deregistered` (its creation if the observation has no time for it): its job ended and it did not power off | remove its registration if any, delete the machine |
+| finished | machine stopped or failed; or running with its job ended (without its registration, or its runner in `jobTaken` and listed online and idle) for longer than the registration timeout since `deregistered` (its creation if the observation has no time for it): it did not power off | remove its registration if any, delete the machine; guarded while the registration is there |
 | expired | now is past the machine's expiry | remove its registration if any, delete the machine, even mid-job |
 | unregistered | machine older than the registration timeout whose runner was never seen online (not in `lastOnline`): still pending, or its registration offline and idle | remove the registration if any, then delete the machine (guarded) |
 | offline | machine whose runner was seen online, now offline and idle, for longer than the registration timeout since `lastOnline` | remove the registration if any, then delete the machine (guarded) |
@@ -294,8 +298,9 @@ Counting:
   a machine shows that the pool had a job or kept spares when it was made. Machines created since the start are no
   such evidence, so a spare replaced in the window does not extend it.
 - `serving` = machines pending or running that no rule deletes and that can take a job. A running machine whose job
-  ended (its registration gone) is left to power off and is not serving: it meets no demand, is no spare and is never
-  deleted as surplus, so a job queued meanwhile gets a new machine within the maximum.
+  ended (its registration gone, or its runner listed online and idle after taking a job) is left to power off and is
+  not serving: it meets no demand, is no spare and is never deleted as surplus, so a job queued meanwhile gets a new
+  machine within the maximum.
 - `present` = every machine listed, in any state, including those being deleted and those powering off after their
   job.
 - creates = `min(wanted − serving, maximum − present)`, at least 0; none while demand is unknown or creation is paused.
@@ -338,8 +343,12 @@ Creation pauses, in memory:
 The pool's last activity, in memory: `SetDemand` records the time when demand is above 0 and when it falls to 0 (the
 end of the last job), and each round keeps the later of that and the decision's `spares.lastActive`.
 
-When the pool first saw each running machine without its runner's registration, in memory (`plan.Deregistered`, kept
-by each round): a machine that has its registration again, stops or goes is dropped from it.
+When the pool first saw each running machine whose job ended, in memory (`plan.Deregistered`, kept by each round): a
+machine that no longer reads so, stops or goes is dropped from it.
+
+Which machines' runners took a job, and when the pool first learned it, in memory (`plan.JobTaken`, kept by each
+round, and set by `Pool.JobTaken` for each runner a job-started or job-completed message names): a machine that goes
+is dropped from it.
 
 When the pool last saw each machine's runner online or busy, in memory (`plan.LastOnline`, kept by each round, and set
 by each deletion GitHub refuses because the runner is running a job): a machine that goes is dropped from it.
@@ -350,11 +359,12 @@ being deleted (`plan.Leaving`), forgets those no longer listed, and reports the 
 on its way out until the cloud reports it stopped. A round that cannot list the machines leaves it as it was.
 
 A new `Pool` over the same cloud and GitHub starts with demand unknown, no configurations, no last activity, no
-deregistration times (a running machine without its registration then has the registration timeout from the first
-round), no last-online times (a machine whose runner is listed offline and idle then counts from its creation, as
-unregistered, and its deletion waits on GitHub's removal of the registration like any guarded one) and no machines on
-their way out (it counts their wait from its first round): its first round cleans up (finished, expired,
-unregistered, orphan) and creates nothing until demand is set.
+record of runners that took a job (a runner listed online and idle whose job completed just before is then taken for
+an idle one, until GitHub removes its registration), no deregistration times (a running machine whose job ended then
+has the registration timeout from the first round), no last-online times (a machine whose runner is listed offline and
+idle then counts from its creation, as unregistered, and its deletion waits on GitHub's removal of the registration
+like any guarded one) and no machines on their way out (it counts their wait from its first round): its first round
+cleans up (finished, expired, unregistered, orphan) and creates nothing until demand is set.
 
 ## Operations
 

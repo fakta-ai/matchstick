@@ -50,9 +50,10 @@ type Claim struct {
 }
 
 // Pool is one pool's loop and the little it remembers between rounds: demand, drain, backoff, when it last saw the
-// pool with a job, when it first saw each running machine without its runner's registration, when it last saw each
-// machine's runner online, when it first saw each machine that is on its way out, and the runner configurations of
-// machines that have not claimed theirs yet. All of it is rebuilt or reset harmlessly after a restart.
+// pool with a job, when it first saw each running machine whose job ended, when it last saw each machine's runner
+// online, which machines' runners took a job, when it first saw each machine that is on its way out, and the runner
+// configurations of machines that have not claimed theirs yet. All of it is rebuilt or reset harmlessly after a
+// restart.
 type Pool struct {
 	settings Settings
 	machines provider.Provider
@@ -77,11 +78,14 @@ type Pool struct {
 	held       map[string]held
 	// leaving is when each machine listed stopped, failed or being deleted was first seen so; only Round touches it.
 	leaving map[string]time.Time
-	// deregistered is when each running machine without its runner's registration was first seen so.
+	// deregistered is when each running machine whose job ended was first seen so.
 	deregistered map[string]time.Time
 	// lastOnline is when each machine's runner was last seen online or busy, or GitHub refused to remove its
 	// registration because it was running a job. Round replaces it; delete adds the refusals.
 	lastOnline map[string]time.Time
+	// jobTaken is when each machine's runner was first known to have taken a job: listed busy, or named by a message.
+	// Round prunes it; JobTaken adds to it.
+	jobTaken map[string]time.Time
 }
 
 // New returns a pool. now is the clock; tests pass their own.
@@ -89,7 +93,7 @@ func New(s Settings, machines provider.Provider, runners github.Runners, m *metr
 	now func() time.Time) *Pool {
 	return &Pool{settings: s, machines: machines, runners: runners, metrics: m, now: now, started: now(),
 		log: log.With("pool", s.Name), wake: make(chan struct{}, 1), held: map[string]held{},
-		lastOnline: map[string]time.Time{}}
+		lastOnline: map[string]time.Time{}, jobTaken: map[string]time.Time{}}
 }
 
 // Name returns the pool's name.
@@ -133,6 +137,16 @@ func (p *Pool) SetListening(listening bool) {
 // pool's runners.
 func (p *Pool) JobStarted(wait time.Duration) {
 	p.metrics.JobStartup.WithLabelValues(p.settings.Name).Observe(wait.Seconds())
+}
+
+// JobTaken records that the pool's runner named runner has taken a job, as GitHub's message that a job started or
+// completed on it says. Its machine serves no other job: once the runner is idle again, the machine waits to power off.
+func (p *Pool) JobTaken(runner string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, seen := p.jobTaken[runner]; !seen {
+		p.jobTaken[runner] = p.now()
+	}
 }
 
 // LastSuccess returns when the last round that could see the pool's machines gathered them; zero before the first.
@@ -188,6 +202,7 @@ func (p *Pool) Observe(ctx context.Context) (plan.Observation, error) {
 	o.Draining = p.draining
 	o.CreationPaused = o.Now.Before(p.pausedUntil)
 	o.LastActive, o.Started = p.lastActive, p.started
+	o.JobTaken = plan.JobTaken(p.jobTaken, o)
 	o.Deregistered = plan.Deregistered(p.deregistered, o)
 	o.LastOnline = plan.LastOnline(p.lastOnline, o)
 	return o, nil
@@ -205,6 +220,8 @@ func (p *Pool) Round(ctx context.Context) (plan.Decision, error) {
 	p.lastSuccess = o.Now
 	p.deregistered = o.Deregistered
 	p.lastOnline = o.LastOnline
+	// from the record as it is now: a message may have named a runner since Observe read it
+	p.jobTaken = plan.JobTaken(p.jobTaken, o)
 	p.mu.Unlock()
 	p.metrics.LastSuccess.WithLabelValues(p.settings.Name).Set(float64(o.Now.Unix()))
 	d := plan.Decide(o, p.settings.Limits)

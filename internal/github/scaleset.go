@@ -303,6 +303,8 @@ type Sink interface {
 	// JobStarted gives, for a job that started on one of the pool's runners, how long it waited between GitHub
 	// assigning it to the scale set and to that runner.
 	JobStarted(wait time.Duration)
+	// JobTaken says the named runner of the pool has taken a job: a job started or completed on it.
+	JobTaken(runner string)
 }
 
 // Listen ensures the scale set (Ensure), then holds a message session for it until ctx ends, reporting demand to sink
@@ -386,6 +388,14 @@ func (s *scaler) Scale(ctx context.Context, m *scaleset.RunnerScaleSetMessage) e
 	}
 	if m == nil {
 		return nil
+	}
+	// Before the demand, whose change starts a round: that round must know a runner whose job just completed, which
+	// GitHub can still list online and idle, as one that ran its job.
+	for _, j := range m.JobStartedMessages {
+		s.sink.JobTaken(j.RunnerName)
+	}
+	for _, j := range m.JobCompletedMessages {
+		s.sink.JobTaken(j.RunnerName)
 	}
 	if m.Statistics != nil {
 		s.sink.SetDemand(m.Statistics.TotalAssignedJobs)

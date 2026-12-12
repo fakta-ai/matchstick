@@ -5,6 +5,16 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- A machine whose runner has just completed its job is no longer deleted as `surplus` before its image powers it off.
+  For a moment after a job completes, GitHub can still list the just-in-time runner online and idle, and the drop in
+  demand starts a round at once, which took the runner for an idle one and deleted its machine while the image was
+  still sending the job's logs. The pool now records each runner that takes a job, from job-started and
+  job-completed messages and from the runner list (`jobTaken` in the observation); such a runner listed online and
+  idle has run its job, so its machine is left to power off like one whose registration is gone, deleted as
+  `finished` (guarded) if it is still running a registration timeout later.
+
 ## [0.8.0] - 2026-12-10
 
 ### Added

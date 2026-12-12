@@ -803,6 +803,79 @@ func TestScaleDownKeepsTheMachineIfTheRegistrationCannotBeRemoved(t *testing.T) 
 	w.expectMachines(0)
 }
 
+// GitHub can list a just-in-time runner online and idle for a moment after its job completes, before it removes the
+// registration, and the demand that falls with the job starts a round at once. The pool knows the runner took a job,
+// from the runner list or from the listener's messages, so its machine is left to power off, as one without its
+// registration is; a runner that never took a job is still reclaimed.
+func TestARunnerWhoseJobJustCompletedIsNoSurplusWhileGitHubStillListsItIdle(t *testing.T) {
+	for _, learned := range []string{"runner list", "messages"} {
+		t.Run(learned, func(t *testing.T) {
+			w := newWorld(t)
+			w.pool.SetDemand(2)
+			w.round()
+			w.boot()
+			names := w.names()
+			used, unused := names[0], names[1]
+			if learned == "runner list" {
+				w.runners.SetRunner(used, true, true)
+				w.round() // the pool sees it busy
+			} else {
+				w.pool.JobTaken(used) // the job started, and completed before a round listed it busy
+				w.pool.JobTaken(used)
+			}
+			w.runners.SetRunner(used, true, false) // completed, still listed
+			w.pool.SetDemand(0)                    // the other job was cancelled before it started
+			w.round()
+			if names := w.names(); !slices.Equal(names, []string{used}) {
+				t.Fatalf("machines = %v, want %s alone: its job's machine powers off, %s, which ran nothing, goes",
+					names, used, unused)
+			}
+			if got := w.counter(w.metrics.Deletions, "surplus"); got != 1 {
+				t.Errorf("surplus deletions = %v, want 1", got)
+			}
+			w.clock.advance(30 * time.Second)
+			w.round() // a periodic round while GitHub still lists it
+			w.expectMachines(1)
+			w.expectRunners(1)
+
+			w.finishJob(used)
+			w.round()
+			w.expectMachines(0)
+			if got := w.counter(w.metrics.Deletions, "finished"); got != 1 {
+				t.Errorf("finished deletions = %v, want 1", got)
+			}
+			if got := w.counter(w.metrics.Deletions, "surplus"); got != 1 {
+				t.Errorf("surplus deletions = %v, want 1", got)
+			}
+		})
+	}
+}
+
+// A runner that took a job and is listed online and idle for longer than the registration timeout is deleted as
+// finished, its registration removed first, so a runner still running its job whatever the list says is kept.
+func TestARunnerListedIdleAfterItsJobIsDeletedAsFinishedAfterTheTimeout(t *testing.T) {
+	w := newWorld(t)
+	w.pool.SetDemand(1)
+	w.round()
+	w.boot()
+	name := w.startJob()
+	w.round()
+	w.runners.Misreport(name, true, false) // listed idle while it runs its job
+	w.pool.SetDemand(0)
+	w.round()
+	w.clock.advance(11 * time.Minute)
+	w.round()
+	w.expectMachines(1) // GitHub refused: the runner is running a job
+
+	w.runners.SetRunner(name, true, false) // its job ended; the registration stays
+	w.round()
+	w.expectMachines(0)
+	w.expectRunners(0)
+	if got := w.counter(w.metrics.Deletions, "finished"); got != 1 {
+		t.Errorf("finished deletions = %v, want 1", got)
+	}
+}
+
 func TestRestartKeepsWorkAndCleansUp(t *testing.T) {
 	w := newWorld(t)
 	w.pool.SetDemand(3)

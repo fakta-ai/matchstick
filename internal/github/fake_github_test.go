@@ -70,12 +70,16 @@ type fakeMessage struct {
 	assigned int
 	jobs     []int64
 	started  []startedJob
-	status   int
-	advance  time.Duration
+	// completed names the runners of job-completed messages.
+	completed []string
+	status    int
+	advance   time.Duration
 }
 
-// startedJob is a job-started message's two times: when GitHub assigned the job to the scale set, and to a runner.
+// startedJob is a job-started message's runner and two times: when GitHub assigned the job to the scale set, and to
+// the runner.
 type startedJob struct {
+	runner            string
 	assigned, started time.Time
 }
 
@@ -548,13 +552,17 @@ func (f *fakeGitHub) poll(w http.ResponseWriter, r *http.Request) {
 		reply(w, m.status, map[string]string{"message": "poll failed"})
 		return
 	}
-	jobs := make([]map[string]any, 0, len(m.jobs)+len(m.started))
+	jobs := make([]map[string]any, 0, len(m.jobs)+len(m.started)+len(m.completed))
 	for _, id := range m.jobs {
 		jobs = append(jobs, map[string]any{"messageType": scaleset.MessageTypeJobAvailable, "runnerRequestId": id})
 	}
 	for i, j := range m.started {
 		jobs = append(jobs, map[string]any{"messageType": scaleset.MessageTypeJobStarted, "runnerRequestId": 100 + i,
-			"runnerName": "runner", "scaleSetAssignTime": j.assigned, "runnerAssignTime": j.started})
+			"runnerName": j.runner, "scaleSetAssignTime": j.assigned, "runnerAssignTime": j.started})
+	}
+	for i, runner := range m.completed {
+		jobs = append(jobs, map[string]any{"messageType": scaleset.MessageTypeJobCompleted, "runnerRequestId": 200 + i,
+			"runnerName": runner, "result": "succeeded"})
 	}
 	body, err := json.Marshal(jobs)
 	if err != nil {
@@ -591,6 +599,14 @@ func (s *sink) record(what string, n int) {
 func (s *sink) SetDemand(n int) { s.record("demand", n) }
 
 func (s *sink) JobStarted(wait time.Duration) { s.record("started", int(wait.Seconds())) }
+
+func (s *sink) JobTaken(runner string) {
+	what := "taken"
+	if s.pool != "" {
+		what += " " + s.pool
+	}
+	s.f.record(what + " " + runner)
+}
 
 func (s *sink) SetListening(on bool) {
 	s.mu.Lock()

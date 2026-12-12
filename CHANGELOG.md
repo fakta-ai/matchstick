@@ -5,6 +5,24 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- A machine whose runner has just completed its job is no longer deleted as `surplus` before its image powers it off.
+  For a moment after a job completes, GitHub can still list the just-in-time runner online and idle, and the drop in
+  demand starts a round at once, which took the runner for an idle one and deleted its machine while the image was
+  still sending the job's logs. A machine whose runner took a job (named by a job-started or job-completed message,
+  listed busy, or refused removal because it runs a job: `jobTaken` in the observation) is now never idle, surplus,
+  unregistered or offline, whatever GitHub lists or the cloud reports. It serves its job while it runs; once the job
+  is over (`jobCompleted`, or its registration gone) it waits to power off and is deleted as `finished` a
+  registration timeout later, counted from the last refusal (`refused`) if that is later, guarded while GitHub still
+  lists its registration. Nothing in this record is cleared while the machine exists. A surplus, unregistered or
+  offline deletion checks the record again before GitHub is asked and before the machine is deleted.
+
+### Security
+
+- Built with Go 1.27.5 and golang.org/x/net v0.64.0, which fix GO-2026-7038 (`encoding/json`), GO-2026-7049 and
+  GO-2026-7051 (`net/http`) and GO-2026-7052 (HTTP/2), each reachable from matchstick's HTTP clients and servers.
+
 ## [0.8.0] - 2026-12-10
 
 ### Added

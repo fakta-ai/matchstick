@@ -83,10 +83,11 @@ type Pool struct {
 	// lastOnline is when each machine's runner was last seen online or busy, or GitHub refused to remove its
 	// registration because it was running a job. Round replaces it; delete adds the refusals.
 	lastOnline map[string]time.Time
-	// jobTaken is when each machine's runner was first known to have taken a job: listed busy, or named by a message.
-	// jobCompleted is when the message that its job completed came. Round prunes both; messages add to them, and
-	// delete drops a completion GitHub contradicts.
-	jobTaken, jobCompleted map[string]time.Time
+	// jobTaken is when each machine's runner was first known to have taken a job: listed busy, or named by a message;
+	// jobCompleted is when the message that its job completed came; refused is when GitHub last refused to remove its
+	// registration because it was running a job. Messages and GitHub's answers add to them; Round drops only machines
+	// that are gone.
+	jobTaken, jobCompleted, refused map[string]time.Time
 }
 
 // New returns a pool. now is the clock; tests pass their own.
@@ -94,7 +95,8 @@ func New(s Settings, machines provider.Provider, runners github.Runners, m *metr
 	now func() time.Time) *Pool {
 	return &Pool{settings: s, machines: machines, runners: runners, metrics: m, now: now, started: now(),
 		log: log.With("pool", s.Name), wake: make(chan struct{}, 1), held: map[string]held{},
-		lastOnline: map[string]time.Time{}, jobTaken: map[string]time.Time{}, jobCompleted: map[string]time.Time{}}
+		lastOnline: map[string]time.Time{}, jobTaken: map[string]time.Time{}, jobCompleted: map[string]time.Time{},
+		refused: map[string]time.Time{}}
 }
 
 // Name returns the pool's name.
@@ -151,8 +153,7 @@ func (p *Pool) JobTaken(runner string) {
 }
 
 // JobCompleted records that the job of the pool's runner named runner completed, as GitHub's message says: its
-// machine serves nothing more, and is left to power off for the registration timeout from now, even while GitHub
-// still lists the registration.
+// machine is left to power off for the registration timeout from now, even while GitHub still lists the registration.
 func (p *Pool) JobCompleted(runner string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -165,12 +166,15 @@ func (p *Pool) JobCompleted(runner string) {
 	}
 }
 
-// tookJob reports whether the machine's runner is known now to have taken a job, messages since the round's
-// observation included.
-func (p *Pool) tookJob(machine string) bool {
+// heldByJob says whether d is a deletion that a machine whose runner took a job never gets (surplus, unregistered,
+// offline) and the pool knows now, messages since the round's observation included, that its runner took one.
+func (p *Pool) heldByJob(d plan.Deletion) bool {
+	if d.Reason != plan.Surplus && d.Reason != plan.Unregistered && d.Reason != plan.Offline {
+		return false
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	_, took := p.jobTaken[machine]
+	_, took := p.jobTaken[d.Machine]
 	return took
 }
 
@@ -228,7 +232,8 @@ func (p *Pool) Observe(ctx context.Context) (plan.Observation, error) {
 	o.CreationPaused = o.Now.Before(p.pausedUntil)
 	o.LastActive, o.Started = p.lastActive, p.started
 	o.JobTaken = plan.JobTaken(p.jobTaken, o)
-	o.JobCompleted = plan.JobCompleted(p.jobCompleted, o)
+	o.JobCompleted = plan.Listed(p.jobCompleted, o)
+	o.Refused = plan.Listed(p.refused, o)
 	o.Deregistered = plan.Deregistered(p.deregistered, o)
 	o.LastOnline = plan.LastOnline(p.lastOnline, o)
 	return o, nil
@@ -248,7 +253,8 @@ func (p *Pool) Round(ctx context.Context) (plan.Decision, error) {
 	p.lastOnline = o.LastOnline
 	// from the records as they are now, pruned by the machines listed: a message may have come since Observe read them
 	p.jobTaken = plan.JobTaken(p.jobTaken, o)
-	p.jobCompleted = plan.JobCompleted(p.jobCompleted, o)
+	p.jobCompleted = plan.Listed(p.jobCompleted, o)
+	p.refused = plan.Listed(p.refused, o)
 	p.mu.Unlock()
 	p.metrics.LastSuccess.WithLabelValues(p.settings.Name).Set(float64(o.Now.Unix()))
 	d := plan.Decide(o, p.settings.Limits)
@@ -318,29 +324,34 @@ func (p *Pool) remove(ctx context.Context, r plan.Removal) {
 
 func (p *Pool) delete(ctx context.Context, d plan.Deletion) {
 	log := p.log.With("machine", d.Machine, "reason", d.Reason)
+	// The round decided on what it observed; a message since may say the runner took a job. Such a machine is never
+	// surplus, unregistered or offline: it is left alone, before GitHub is asked and after it answers (GitHub accepts
+	// the removal once the job completed, and the machine is then in its post-job work).
+	if p.heldByJob(d) {
+		log.Info("runner took a job; keeping its machine")
+		return
+	}
 	if d.RunnerID != 0 {
 		err := p.runners.Remove(ctx, d.RunnerID)
 		switch {
 		case err == nil:
 			p.metrics.Removals.WithLabelValues(p.settings.Name, string(d.Reason)).Inc()
-			// The round decided on what it observed; a message since may say the runner took a job, and GitHub accepts
-			// the removal once that job completed. That machine is not surplus, offline or unregistered but in its
-			// post-job work: without its registration, the next rounds leave it to power off.
-			if d.Guarded && d.Reason != plan.Finished && p.tookJob(d.Machine) {
-				log.Info("runner took a job; leaving its machine to power off")
-				return
-			}
 			// Counted now: if the cloud fails to delete the machine, the next rounds see it running without its
 			// registration and delete it as finished.
 			if d.Reason == plan.Unregistered {
 				p.countUnregistered()
 			}
 		case d.Guarded && errors.Is(err, github.ErrJobRunning):
-			// Whatever GitHub's runner list says of it, the runner is online, and its job has not completed: the next
-			// rounds count from now.
+			// Whatever GitHub's runner list says of it, the runner is online and running a job: it took one, and its
+			// job ends no earlier than now. Nothing is cleared: a completion that came meanwhile stays, the refusal
+			// only moves the end.
 			p.mu.Lock()
-			p.lastOnline[d.Machine] = p.now()
-			delete(p.jobCompleted, d.Machine)
+			now := p.now()
+			p.lastOnline[d.Machine] = now
+			if _, seen := p.jobTaken[d.Machine]; !seen {
+				p.jobTaken[d.Machine] = now
+			}
+			p.refused[d.Machine] = now
 			p.mu.Unlock()
 			log.Info("runner is running a job; keeping its machine")
 			return
@@ -350,6 +361,10 @@ func (p *Pool) delete(ctx context.Context, d plan.Deletion) {
 		default:
 			log.Warn("registration removal failed; deleting the machine anyway", "error", err)
 		}
+	}
+	if p.heldByJob(d) {
+		log.Info("runner took a job; leaving its machine to power off")
+		return
 	}
 	if err := p.machines.Delete(ctx, d.Machine); err != nil {
 		log.Warn("machine deletion failed", "error", err)

@@ -550,10 +550,10 @@ func TestAMachineWhoseBusyRunnerIsListedOfflineIsKeptUntilItsJobEnds(t *testing.
 		w.expectMachines(1)
 	}
 	w.expectRunners(1)
-	// Each refusal counts as seeing the runner online: GitHub is asked again only a registration timeout later, and
-	// once by the new process, which had not seen it.
-	if asked != 3 {
-		t.Errorf("removals asked = %d, want 3", asked)
+	// The process that saw it busy knows its runner took a job, which is never offline or unregistered: it never asks.
+	// The new process, which had not seen it, asks once; GitHub's refusal tells it the runner took a job.
+	if asked != 1 {
+		t.Errorf("removals asked = %d, want 1", asked)
 	}
 	if got := w.gauge(w.metrics.CreationPaused); got != 0 {
 		t.Errorf("creation paused = %v, want 0", got)
@@ -899,9 +899,9 @@ func TestAMachineGetsTheRegistrationTimeoutFromItsJobsCompletionToPowerOff(t *te
 	}
 }
 
-// A completion GitHub contradicts (it refuses the removal: the runner runs a job) is dropped: the machine is not
-// asked about again on that account, and is left until its registration goes.
-func TestACompletionGitHubContradictsIsDropped(t *testing.T) {
+// A refusal after a completion (GitHub says the runner runs a job) moves the job's end to the refusal: GitHub is
+// asked again a registration timeout later, not before, and the completion stays.
+func TestARefusalAfterACompletionMovesTheJobsEnd(t *testing.T) {
 	w := newWorld(t)
 	asked := w.removals()
 	w.pool.SetDemand(1)
@@ -913,17 +913,101 @@ func TestACompletionGitHubContradictsIsDropped(t *testing.T) {
 	w.round()
 	w.clock.advance(11 * time.Minute)
 	w.round() // GitHub refuses
-	for range 10 {
+	for range 19 {
 		w.clock.advance(30 * time.Second)
 		w.round()
 	}
 	w.expectMachines(1)
 	if *asked != 1 {
-		t.Errorf("removals asked = %d, want 1", *asked)
+		t.Errorf("removals asked = %d within the registration timeout of the refusal, want 1", *asked)
+	}
+	w.clock.advance(time.Minute)
+	w.round()
+	if *asked != 2 {
+		t.Errorf("removals asked = %d after the registration timeout of the refusal, want 2", *asked)
 	}
 	w.finishJob(name)
 	w.round()
 	w.expectMachines(0)
+}
+
+// GitHub refuses to remove a registration because the runner runs a job; the job completes, and its completion
+// reaches the pool before the refusal does. The completion stands: the machine serves nothing, so the pool's one idle
+// spare is no surplus.
+func TestACompletionThatOvertakesARefusalStands(t *testing.T) {
+	s := idleSettings()
+	s.Limits.Maximum = 2 // no replacement is made while GitHub refuses
+	w := newWorldWith(t, s)
+	w.pool.SetDemand(1)
+	w.round() // the job's machine and the spare
+	w.boot()
+	w.round() // the pool sees both online
+	names := w.names()
+	job, spare := names[0], names[1]
+	w.runners.SetRunner(job, true, true)
+	w.runners.Misreport(job, false, false) // its job runs, listed offline: the pool never learns it took one
+	refused := false
+	w.runners.AfterRemove(func(name string, err error) {
+		if name != job || !errors.Is(err, github.ErrJobRunning) || refused {
+			return
+		}
+		refused = true
+		w.runners.SetRunner(job, true, false) // completed, still listed
+		w.pool.JobCompleted(job)
+		w.pool.SetDemand(0)
+	})
+	for range 24 { // 12 minutes: the pool asks to remove the offline runner's registration
+		w.clock.advance(30 * time.Second)
+		w.round()
+	}
+	if !refused {
+		t.Fatal("the pool never asked to remove the runner's registration")
+	}
+	w.round()
+	if names := w.names(); !slices.Contains(names, spare) || !slices.Contains(names, job) {
+		t.Fatalf("machines = %v, want the spare %s and %s, which powers off", names, spare, job)
+	}
+	if got := w.counter(w.metrics.Deletions, "surplus"); got != 0 {
+		t.Errorf("surplus deletions = %v, want 0", got)
+	}
+	w.finishJob(job)
+	w.round()
+	if names := w.names(); !slices.Equal(names, []string{spare}) {
+		t.Fatalf("machines = %v, want the spare %s alone", names, spare)
+	}
+}
+
+// A cloud that can't tell a machine's power state reports it pending. A machine whose job completed and whose
+// registration is gone, reported pending, gets the registration timeout from the completion to power off, and is
+// never taken for one whose runner never came online.
+func TestAPendingMachineWhoseJobCompletedIsLeftToPowerOff(t *testing.T) {
+	w := newWorld(t)
+	w.pool.SetDemand(1)
+	w.round()
+	w.boot()
+	name := w.startJob()
+	w.round() // the pool sees it busy
+	w.clock.advance(15 * time.Minute)
+	w.round()
+	w.pool.JobCompleted(name)
+	w.runners.Finish(name)
+	w.machines.SetState(name, plan.Pending)
+	w.pool.SetDemand(0)
+	for range 19 {
+		w.round()
+		w.clock.advance(30 * time.Second)
+	}
+	w.round()
+	w.expectMachines(1)
+	w.clock.advance(time.Minute)
+	w.round()
+	w.expectMachines(0)
+	if got := w.counter(w.metrics.Deletions, "finished"); got != 1 {
+		t.Errorf("finished deletions = %v, want 1", got)
+	}
+	if got := w.counter(w.metrics.Deletions, "unregistered") + w.counter(w.metrics.Deletions, "offline"); got != 0 {
+		t.Errorf("unregistered and offline deletions = %v, want 0", got)
+	}
 }
 
 // A round decides on the runners it observed; GitHub answers the removal of an idle runner's registration later. If

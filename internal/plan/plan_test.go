@@ -191,13 +191,43 @@ func TestDecide(t *testing.T) {
 		},
 		{
 			// GitHub can list a runner online and idle as its job starts, or runs, or just completed.
-			name: "surplus never takes a runner that took a job, however it is listed",
+			name: "a runner that took a job is never available or surplus, however it is listed",
 			obs: Observation{Now: now, Demand: new(0),
 				Machines: []Machine{machine("took", Running, 5*time.Minute), machine("unused", Running, time.Minute)},
 				Runners:  []Runner{runner(1, "took", 5*time.Minute, false), runner(2, "unused", time.Minute, false)},
 				JobTaken: map[string]time.Time{"took": ago(4 * time.Minute)}},
 			want: Decision{Serving: 1, Present: 2,
 				Deletions: []Deletion{{Machine: "unused", Reason: Surplus, RunnerID: 2, Guarded: true}}},
+		},
+		{
+			name: "a runner that took a job is never unregistered or offline: its job runs on",
+			obs: Observation{Now: now, Demand: new(0),
+				Machines: []Machine{machine("listed-offline", Running, time.Hour), machine("never", Running, time.Hour)},
+				Runners: []Runner{{ID: 1, Name: "listed-offline", CreatedAt: ago(time.Hour)},
+					{ID: 2, Name: "never", CreatedAt: ago(time.Hour)}},
+				LastOnline: map[string]time.Time{"listed-offline": ago(40 * time.Minute)},
+				JobTaken:   map[string]time.Time{"listed-offline": ago(40 * time.Minute), "never": ago(50 * time.Minute)}},
+			want: Decision{Serving: 2, Present: 2},
+		},
+		{
+			// A cloud that can't tell a machine's power state reports it pending.
+			name: "a pending machine whose job completed, without its registration, waits from the completion",
+			obs: Observation{Now: now, Demand: new(0), Runners: []Runner{},
+				Machines:     []Machine{machine("unknown", Pending, time.Hour), machine("late", Pending, time.Hour)},
+				JobTaken:     map[string]time.Time{"unknown": ago(50 * time.Minute), "late": ago(50 * time.Minute)},
+				JobCompleted: map[string]time.Time{"unknown": ago(9 * time.Minute), "late": ago(11 * time.Minute)},
+				Deregistered: map[string]time.Time{"unknown": now, "late": now}},
+			want: Decision{Present: 2, Deletions: []Deletion{{Machine: "late", Reason: Finished}}},
+		},
+		{
+			name: "a refusal after the completion moves the job's end to the refusal",
+			obs: Observation{Now: now, Demand: new(0),
+				Machines:     []Machine{machine("done", Running, time.Hour)},
+				Runners:      []Runner{runner(1, "done", time.Hour, false)},
+				JobTaken:     map[string]time.Time{"done": ago(50 * time.Minute)},
+				JobCompleted: map[string]time.Time{"done": ago(11 * time.Minute)},
+				Refused:      map[string]time.Time{"done": ago(2 * time.Minute)}},
+			want: Decision{Present: 1},
 		},
 		{
 			name: "a job that completed: its machine waits to power off from the completion, serving nothing",
@@ -329,10 +359,12 @@ func TestDeregistered(t *testing.T) {
 	o := Observation{Now: now,
 		Machines: []Machine{machine("seen", Running, time.Hour), machine("new", Running, time.Hour),
 			machine("registered", Running, time.Hour), machine("booting", Pending, time.Minute),
-			machine("stopped", Stopped, time.Hour)},
-		Runners: []Runner{runner(1, "registered", time.Hour, true)}}
+			machine("stopped", Stopped, time.Hour), machine("unknown-state", Pending, time.Hour)},
+		Runners:  []Runner{runner(1, "registered", time.Hour, true)},
+		JobTaken: map[string]time.Time{"unknown-state": ago(time.Hour)}}
 	since := map[string]time.Time{"seen": ago(5 * time.Minute), "registered": ago(time.Minute), "gone": ago(time.Hour)}
-	want := map[string]time.Time{"seen": ago(5 * time.Minute), "new": now}
+	// A pending machine counts once its runner took a job: the cloud reports pending when it can't tell.
+	want := map[string]time.Time{"seen": ago(5 * time.Minute), "new": now, "unknown-state": now}
 	if got := Deregistered(since, o); !reflect.DeepEqual(got, want) {
 		t.Errorf("got %v, want %v", got, want)
 	}
@@ -343,7 +375,7 @@ func TestDeregistered(t *testing.T) {
 	}
 }
 
-func TestJobTakenAndCompleted(t *testing.T) {
+func TestJobTakenAndListed(t *testing.T) {
 	o := Observation{Now: now,
 		Machines: []Machine{machine("busy", Running, time.Hour), machine("told", Running, time.Hour),
 			machine("idle", Running, time.Minute), machine("ended", Running, time.Hour)},
@@ -356,14 +388,14 @@ func TestJobTakenAndCompleted(t *testing.T) {
 	if got := JobTaken(since, o); !reflect.DeepEqual(got, want) {
 		t.Errorf("taken: got %v, want %v", got, want)
 	}
-	// Completions come from messages alone: kept while their machines are listed.
+	// Completions and refusals come from messages and answers alone: kept while their machines are listed.
 	completedWant := map[string]time.Time{"told": ago(time.Minute), "ended": ago(time.Hour)}
-	if got := JobCompleted(since, o); !reflect.DeepEqual(got, completedWant) {
-		t.Errorf("completed: got %v, want %v", got, completedWant)
+	if got := Listed(since, o); !reflect.DeepEqual(got, completedWant) {
+		t.Errorf("listed: got %v, want %v", got, completedWant)
 	}
 	// Without the runner list, both are still pruned by the machines listed, so neither grows while GitHub is down.
 	o.Runners = nil
-	for _, record := range []func(map[string]time.Time, Observation) map[string]time.Time{JobTaken, JobCompleted} {
+	for _, record := range []func(map[string]time.Time, Observation) map[string]time.Time{JobTaken, Listed} {
 		if got := record(since, o); !reflect.DeepEqual(got, completedWant) {
 			t.Errorf("without the runner list: got %v, want %v", got, completedWant)
 		}

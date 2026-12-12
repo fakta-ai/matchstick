@@ -10,13 +10,13 @@ versions follow [Semantic Versioning](https://semver.org/).
 - A machine whose runner has just completed its job is no longer deleted as `surplus` before its image powers it off.
   For a moment after a job completes, GitHub can still list the just-in-time runner online and idle, and the drop in
   demand starts a round at once, which took the runner for an idle one and deleted its machine while the image was
-  still sending the job's logs. The pool now records each runner that takes a job, from job-started messages and from
-  the runner list (`jobTaken` in the observation), and never takes such a runner for an idle one; and each job's
-  completion, from job-completed messages (`jobCompleted`): that machine serves nothing more and gets the registration
-  timeout from the completion to power off, then is deleted as `finished`, guarded while GitHub still lists its
-  registration. A completion GitHub contradicts by refusing the removal is dropped. A surplus, unregistered or offline
-  deletion whose registration GitHub removed checks the record again before deleting the machine, so a runner that
-  took a job after the round observed it keeps its machine to power off.
+  still sending the job's logs. A machine whose runner took a job (named by a job-started or job-completed message,
+  listed busy, or refused removal because it runs a job: `jobTaken` in the observation) is now never idle, surplus,
+  unregistered or offline, whatever GitHub lists or the cloud reports. It serves its job while it runs; once the job
+  is over (`jobCompleted`, or its registration gone) it waits to power off and is deleted as `finished` a
+  registration timeout later, counted from the last refusal (`refused`) if that is later, guarded while GitHub still
+  lists its registration. Nothing in this record is cleared while the machine exists. A surplus, unregistered or
+  offline deletion checks the record again before GitHub is asked and before the machine is deleted.
 
 ### Security
 

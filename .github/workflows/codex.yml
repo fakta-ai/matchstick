@@ -26,7 +26,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: fakta-ai/codex-gate@5b7b15a020cffb1a4d8c9c172942b9e21b595fb2 # v1.0.0
+      - uses: fakta-ai/codex-gate@66c3fb59092a6a44f4d0b06add5de748ab771389 # v1.1.0
         with:
           trusted-apps: dependabot[bot] 49699333
           trusted-paths: flake.lock
